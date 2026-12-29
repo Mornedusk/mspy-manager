@@ -16,7 +16,7 @@ mod tests;
 
 pub use api::*;
 pub use engine::Engine;
-pub use search::{filter_phrases, filter_words};
+pub use search::{filter_phrases, filter_word_rows, filter_words};
 use std::{path::PathBuf, sync::Arc};
 
 fn invalid(msg: &str) -> Error {
