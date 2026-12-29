@@ -9,8 +9,8 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use mspy_core::{
-    Command, ConflictPolicy, Format, ImportRequest, PackId, Phrase, RowId, Settings, Slot,
-    SnapshotId, Target, Theme, ViewData,
+    Command, ConflictPolicy, Format, ImportRequest, PackId, Phrase, RowId, Settings, Slot, Target,
+    Theme, ViewData,
 };
 use mspy_win::{Backdrop, Dialog, Launch};
 use std::{path::PathBuf, sync::Arc};
@@ -27,22 +27,18 @@ mod phrases;
 mod quick_add;
 #[path = "views/settings.rs"]
 mod settings;
-#[path = "views/snapshots.rs"]
-mod snapshots;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Phrases,
     Packs,
     Candidates,
-    Snapshots,
     Settings,
 }
-const PAGES: [(Page, &str, &str); 5] = [
+const PAGES: [(Page, &str, &str); 4] = [
     (Page::Phrases, "自定义短语", "\u{e8d2}"),
     (Page::Packs, "词库包", "\u{e8f1}"),
     (Page::Candidates, "候选词", "\u{e8ef}"),
-    (Page::Snapshots, "时光机快照", "\u{e81c}"),
     (Page::Settings, "设置", "\u{e713}"),
 ];
 #[derive(Clone, Copy, PartialEq)]
@@ -55,10 +51,16 @@ enum Confirm {
     Delete(RowId),
     Uninstall(PackId),
     Clear,
-    Restore(SnapshotId),
+}
+const CLEAR_NOTICE: &str =
+    "仅清理微软拼音输入历史。此操作会清空历史记录，建议清理前先导出所需词库。";
+#[derive(Clone, Copy)]
+enum ExportKind {
+    Phrases,
+    Udl,
 }
 enum Panel {
-    Export,
+    Export(ExportKind),
     Name(PathBuf),
     Review,
     Confirm(Confirm),
@@ -72,14 +74,12 @@ const QUERY: usize = 0;
 const TEXT: usize = 1;
 const CODE: usize = 2;
 const NAME: usize = 3;
-const LABEL: usize = 4;
-const RANK: usize = 5;
-const FIELDS: [&str; 6] = [
+const RANK: usize = 4;
+const FIELDS: [&str; 5] = [
     "搜索  ·  Ctrl+K",
     "短语内容",
     "输入码",
     "词库名称",
-    "快照名称",
     "候选位",
 ];
 
@@ -90,7 +90,7 @@ pub struct Shell {
     p: Palette,
     requested: Backdrop,
     material: bool,
-    fields: [Entity<Field>; 6],
+    fields: [Entity<Field>; FIELDS.len()],
     root: FocusHandle,
     overlay: FocusHandle,
     restore: Option<FocusHandle>,
@@ -103,7 +103,6 @@ pub struct Shell {
     slot: Slot,
     draft: Option<Draft>,
     panel: Option<Panel>,
-    restore_consent: bool,
     picking: bool,
     rank: u16,
     policy: ConflictPolicy,
@@ -111,6 +110,9 @@ pub struct Shell {
     import_file: Option<PathBuf>,
     error: Option<String>,
     apply_after: bool,
+}
+fn readable(v: &ViewData, slot: Slot) -> bool {
+    v.capabilities.get(&slot).is_some_and(|c| c.readable)
 }
 fn writable(v: &ViewData, slot: Slot) -> bool {
     v.capabilities.get(&slot).is_some_and(|c| c.writable)
@@ -176,7 +178,7 @@ impl Shell {
         let p = theme::palette(&settings, d.appearance);
         let requested = theme::material(&settings, d.appearance, quick);
         let material = chrome::decorate(w, p.dark, requested);
-        let fields = std::array::from_fn(|i| Field::new(FIELDS[i], i == TEXT && !quick, p, w, cx));
+        let fields = std::array::from_fn(|i| Field::new(FIELDS[i], i == TEXT, p, w, cx));
         let mut shell = Self {
             driver: driver.clone(),
             quick,
@@ -197,7 +199,6 @@ impl Shell {
             slot: Slot::Pinned,
             draft: None,
             panel: None,
-            restore_consent: false,
             picking: false,
             rank: 1,
             policy: ConflictPolicy::KeepExisting,
@@ -362,7 +363,6 @@ impl Shell {
                 self.ambiguous = false;
                 self.present(Panel::Review, w, cx)
             }
-            Command::TakeSnapshot(_) => self.set(LABEL, "", w, cx),
             Command::Discard if matches!(self.panel, Some(Panel::Confirm(Confirm::Close))) => {
                 self.driver.update(cx, |d, _| d.words = None);
                 w.remove_window()
@@ -370,8 +370,8 @@ impl Shell {
             Command::AcceptImport { .. }
             | Command::CancelImport(_)
             | Command::ExportPhrases { .. }
+            | Command::ExportUdl { .. }
             | Command::ClearHistory
-            | Command::Restore(_)
             | Command::UninstallPack(_) => self.dismiss(w, cx),
             Command::Discard if self.driver.read(cx).words.is_none() => self.dismiss(w, cx),
             Command::Load if self.driver.read(cx).words.is_some() => self.back(w, cx),
@@ -406,7 +406,6 @@ impl Shell {
         if self.revision != revision {
             self.revision = revision;
             self.selected_id = None;
-            self.restore_consent = false;
         }
         if self.quick {
             return;
@@ -417,7 +416,6 @@ impl Shell {
         let source = match self.page {
             Page::Phrases => Source::Phrases(v.phrases.clone(), self.conflicts),
             Page::Candidates => Source::Candidates(v.candidates.clone(), self.slot),
-            Page::Snapshots => Source::Snapshots(v.snapshots.clone()),
             Page::Packs if self.driver.read(cx).words.is_some() => {
                 Source::Words(self.driver.read(cx).words.as_ref().unwrap().1.clone())
             }
@@ -472,7 +470,6 @@ impl Shell {
             self.restore = w.focused(cx)
         }
         self.error = None;
-        self.restore_consent = false;
         self.panel = Some(panel);
         self.overlay.focus(w, cx);
         cx.notify()
@@ -481,7 +478,6 @@ impl Shell {
         let cancel_quit = matches!(self.panel, Some(Panel::Confirm(Confirm::Quit)));
         let return_to_review = cancel_quit && !self.quick && self.driver.read(cx).preview.is_some();
         self.panel = return_to_review.then_some(Panel::Review);
-        self.restore_consent = false;
         self.error = None;
         if cancel_quit {
             self.driver.update(cx, |d, _| d.quit_requested = false);
@@ -559,11 +555,6 @@ impl Shell {
                 self.dismiss(w, cx);
                 self.edit_phrase(None, w, cx)
             }
-            Confirm::Restore(id) => {
-                if self.can_restore(id, cx) {
-                    self.submit(Command::Restore(id), cx);
-                }
-            }
             Confirm::Uninstall(id) => {
                 self.submit(Command::UninstallPack(id), cx);
             }
@@ -610,38 +601,12 @@ impl Shell {
                 ),
                 "卸载",
             ),
-            Confirm::Clear => (
-                "清理输入历史？",
-                format!(
-                    "仅清理微软拼音输入历史。操作先暂存，写入前会创建可恢复的快照。当前保留最近 {} 份自动快照。",
-                    v.as_ref().map_or(20, |v| v.settings.keep_snapshots)
-                ),
-                "暂存清理",
-            ),
-            Confirm::Restore(id) => ("回滚到此快照？", self.restore_summary(id, cx), "确认回滚"),
+            Confirm::Clear => ("清理输入历史？", CLEAR_NOTICE.into(), "暂存清理"),
         };
-        let blocked = matches!(which, Confirm::Restore(_)) && self.driver.read(cx).dirty() > 0;
-        let enabled = match which {
-            Confirm::Restore(id) => self.can_restore(id, cx),
-            _ => !self.busy(cx),
-        };
+        let enabled = !self.busy(cx);
         modal(self.p, title)
             .overflow_y_scroll()
             .child(message)
-            .when_some(
-                match which {
-                    Confirm::Restore(id) => self.restore_warning(id, cx),
-                    _ => None,
-                },
-                |m, warning| m.child(warning),
-            )
-            .when(blocked, |m| {
-                m.child(info(
-                    self.p,
-                    "请先让当前更改生效或放弃更改，再回滚快照。",
-                    true,
-                ))
-            })
             .child(
                 toolbar()
                     .justify_end()
@@ -650,7 +615,7 @@ impl Shell {
                         "cancel",
                         "取消",
                         Standard,
-                        !self.busy(cx),
+                        enabled,
                         cx.listener(|s, _, w, cx| s.dismiss(w, cx)),
                     ))
                     .child(button(
@@ -689,7 +654,7 @@ fn shortcut(
         (false, "escape") => Some(Shortcut::Cancel),
         (false, "tab") => Some(Shortcut::Tab),
         _ if modal => None,
-        (true, "s") => Some(Shortcut::Save),
+        (true, "s") | (true, "enter") => Some(Shortcut::Save),
         (false, "enter") => Some(Shortcut::Enter),
         _ if quick => None,
         (true, "k") => Some(Shortcut::Find),
@@ -749,7 +714,9 @@ impl Shell {
             }
             _ if self.busy(cx) => return,
             Shortcut::Save if self.quick => self.quick_submit(cx),
-            Shortcut::Enter if self.quick && focused.is_some() => self.quick_submit(cx),
+            Shortcut::Enter if self.quick && matches!(focused, Some(CODE | RANK)) => {
+                self.quick_submit(cx)
+            }
             Shortcut::Save if self.draft.is_some() => self.save_phrase(true, cx),
             Shortcut::Save if self.driver.read(cx).dirty() > 0 => {
                 self.submit(Command::Apply, cx);
@@ -771,14 +738,6 @@ impl Shell {
                     _ => 0,
                 };
                 self.select(i, w, cx)
-            }
-            Shortcut::Enter if self.root.is_focused(w) && self.page == Page::Snapshots => {
-                if let Some(i) = self.selected
-                    && let Some(v) = self.data(cx)
-                    && let Some(snap) = v.snapshots.get(self.search.index(i))
-                {
-                    self.present(Panel::Confirm(Confirm::Restore(snap.id)), w, cx);
-                }
             }
             Shortcut::Enter if self.root.is_focused(w) && self.page == Page::Phrases => {
                 if let Some(i) = self.selected
@@ -965,7 +924,6 @@ impl Shell {
                 Page::Phrases => self.phrases(v, cx),
                 Page::Packs => self.packs(v, cx),
                 Page::Candidates => self.candidates(v, cx),
-                Page::Snapshots => self.snapshots(v, cx),
                 Page::Settings => self.settings(v, cx),
             };
             content = content.child(grow().min_h_0().child(body))
@@ -1000,7 +958,12 @@ impl Render for Shell {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(p.text)
-            .bg(if self.material { p.tint } else { p.solid })
+            .when(self.quick, |root| {
+                root.bg(p.flyout).border_1().border_color(p.divider)
+            })
+            .when(!self.quick, |root| {
+                root.bg(if self.material { p.tint } else { p.solid })
+            })
             .child(chrome::titlebar(p, dirty, self.quick, w.is_maximized()))
             .child(if self.quick {
                 self.quick_view(cx)
@@ -1011,7 +974,7 @@ impl Render for Shell {
             Some(Panel::Confirm(c)) => Some(self.confirmation(*c, cx)),
             Some(Panel::Name(path)) => Some(self.name_panel(path, cx)),
             Some(Panel::Review) => self.review(cx),
-            Some(Panel::Export) => Some(self.export_panel(cx)),
+            Some(Panel::Export(kind)) => Some(self.export_panel(*kind, cx)),
             None => self.draft.as_ref().map(|d| self.editor(d, cx)),
         };
         if let Some(layer) = overlay {
@@ -1072,6 +1035,12 @@ fn windows_render_smoke() {
                     let handle = cx
                         .update(|cx| {
                             let mut options = chrome::options(quick, cx);
+                            if quick {
+                                assert!(matches!(
+                                    options.window_background,
+                                    WindowBackgroundAppearance::Opaque
+                                ));
+                            }
                             options.show = false;
                             options.focus = false;
                             cx.open_window(options, move |w, cx| {
@@ -1094,6 +1063,8 @@ fn windows_render_smoke() {
                     if quick {
                         handle
                             .update(cx, |s, w, cx| {
+                                assert_eq!(s.requested, Backdrop::Solid);
+                                assert!(!s.material);
                                 assert!(s.fields[TEXT].read(cx).focus.is_focused(w))
                             })
                             .unwrap();
@@ -1194,7 +1165,9 @@ fn windows_render_smoke() {
                             .update(cx, |s, w, cx| s.confirm(Confirm::DropDraft, w, cx))
                             .unwrap();
                         handle
-                            .update(cx, |s, w, cx| s.present(Panel::Export, w, cx))
+                            .update(cx, |s, w, cx| {
+                                s.present(Panel::Export(ExportKind::Phrases), w, cx)
+                            })
                             .unwrap();
                         draw(cx);
                         key("escape", cx);
@@ -1249,20 +1222,16 @@ fn windows_render_smoke() {
                                 assert!(s.selected.is_none() && s.selected_id.is_none());
                             })
                             .unwrap();
-                        let id = SnapshotId(1);
                         handle
                             .update(cx, |s, w, cx| {
-                                s.present(Panel::Confirm(Confirm::Restore(id)), w, cx);
-                                assert!(!s.can_restore(id, cx));
-                                s.confirm(Confirm::Restore(id), w, cx);
-                                assert!(requests.is_empty());
+                                s.navigate(Page::Packs, w, cx);
+                                s.present(Panel::Export(ExportKind::Udl), w, cx);
                             })
                             .unwrap();
                         draw(cx);
                         key("tab", cx);
                         draw(cx);
-                        // The checkbox is first. Reverse wrap must reach Cancel
-                        // while the destructive action is disabled.
+                        // Reverse wrap from the first format should reach Cancel.
                         let first = handle
                             .update(cx, |_, w, cx| w.focused(cx).unwrap())
                             .unwrap();
@@ -1274,28 +1243,39 @@ fn windows_render_smoke() {
                                 assert!(
                                     !s.overlay.is_focused(w) && s.overlay.contains_focused(w, cx)
                                 );
+                                s.picked(
+                                    Dialog::ExportUdlRime,
+                                    None,
+                                    Ok(Some("test.tsv".into())),
+                                    w,
+                                    cx,
+                                );
                             })
                             .unwrap();
-                        key("tab", cx);
-                        draw(cx);
-                        key("space", cx);
-                        cx.update_window(handle.into(), |_, w, cx| {
-                            w.dispatch_event(
-                                PlatformInput::KeyUp(KeyUpEvent {
-                                    keystroke: Keystroke::parse("space").unwrap(),
-                                }),
-                                cx,
-                            );
-                        })
-                        .unwrap();
+                        assert!(matches!(
+                            requests.try_recv(),
+                            Ok((2, Command::ExportUdl { format: Format::Rime, path }))
+                                if path == std::path::Path::new("test.tsv")
+                        ));
+                        cx.update(|cx| {
+                            driver.update(cx, |d, cx| {
+                                d.finish(
+                                    Ok(mspy_core::Reply {
+                                        view: d.view.clone().unwrap(),
+                                        detail: mspy_core::Detail::Exported(42),
+                                        warnings: vec![],
+                                    }),
+                                    cx,
+                                )
+                            })
+                        });
                         handle
-                            .update(cx, |s, w, cx| {
-                                assert!(s.can_restore(id, cx));
-                                s.dismiss(w, cx);
-                                assert!(!s.restore_consent);
-                                s.present(Panel::Confirm(Confirm::Restore(id)), w, cx);
-                                assert!(!s.can_restore(id, cx));
-                                s.dismiss(w, cx);
+                            .update(cx, |s, _, cx| {
+                                assert!(s.panel.is_none());
+                                assert_eq!(
+                                    s.driver.read(cx).banner,
+                                    Some(("已导出 42 条词库词条".into(), false))
+                                );
                             })
                             .unwrap();
                         for (page, _, _) in PAGES {

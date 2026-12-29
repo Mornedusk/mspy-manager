@@ -45,6 +45,11 @@ pub enum Dialog {
     ExportText,
     ExportSogou,
     ExportRime,
+    ExportUdlDat,
+    ExportUdlText,
+    ExportUdlRime,
+    ExportBundle,
+    ImportBundle,
 }
 
 #[cfg(windows)]

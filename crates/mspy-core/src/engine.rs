@@ -45,7 +45,7 @@ fn fresh(ime: &mut dyn LiveIme) -> Result<Image> {
 impl State {
     fn load(root: &Path, ime: &mut dyn LiveIme, warnings: &mut Vec<String>) -> Result<Self> {
         let base = fresh(ime)?;
-        snapshot::recover(root, &base)?;
+        commit::recover(root, &base)?;
         let disk = Arc::new(Manifest::load(root)?);
         let view = ViewData {
             revision: 0,
@@ -55,7 +55,6 @@ impl State {
             phrases: Arc::default(),
             packs: disk.list(),
             candidates: Arc::default(),
-            snapshots: snapshot::list(root, None, None, warnings)?,
             history_bytes: None,
             settings: store::load(&root.join("settings.json"))?,
         };
@@ -268,31 +267,10 @@ impl State {
         }
         Ok(())
     }
-    fn restore(&mut self, root: &Path, id: SnapshotId) -> Result<()> {
-        self.clean()?;
-        let (image, manifest) = snapshot::restore(root, id)?;
-        if let Some(mut m) = manifest {
-            merge::refresh(&mut m, bytes(&image, Slot::Udl))?;
-            self.view.packs_dirty =
-                m.packs != self.disk.packs || m.ownership != self.disk.ownership;
-            self.view.packs = m.list();
-            self.staged = Arc::new(m);
-        }
-        for (slot, b) in image {
-            if self.base.get(&slot) == Some(&b) {
-                continue;
-            }
-            self.writable(slot)?;
-            self.update_rows(slot, b.as_deref())?;
-            self.set(slot, b);
-        }
-        Ok(())
-    }
     fn apply(
         &mut self,
         root: &Path,
         ime: &mut dyn LiveIme,
-        label: &str,
         warnings: &mut Vec<String>,
     ) -> Result<Detail> {
         if self.clean().is_ok() {
@@ -312,29 +290,13 @@ impl State {
         }
         let mut staged = self.staged.as_ref().clone();
         staged.generation = self.disk.generation.checked_add(1).ok_or_else(changed)?;
-        let (backup, report, live) =
-            snapshot::commit(root, ime, &self.base, &changes, &self.disk, &staged, label)?;
+        let (report, live) = commit::commit(root, ime, &self.base, &changes, &self.disk, &staged)?;
         self.staged = Arc::new(staged);
         self.disk = self.staged.clone();
         self.refresh_live(live, warnings);
         self.view.dirty.clear();
         self.view.packs_dirty = false;
-        self.view.snapshots = snapshot::list(
-            root,
-            Some(self.view.settings.keep_snapshots),
-            Some(backup.id),
-            warnings,
-        )
-        .unwrap_or_else(|_| {
-            warnings.push("已保存，但无法完成快照清理".into());
-            std::iter::once(backup.clone())
-                .chain(self.view.snapshots.iter().cloned())
-                .collect()
-        });
-        Ok(Detail::Applied {
-            backup: backup.id,
-            report,
-        })
+        Ok(Detail::Applied { report })
     }
 }
 
@@ -356,16 +318,15 @@ impl Engine {
         let mut warnings = Vec::new();
         let loading = matches!(cmd, Command::Load | Command::Discard);
         // Acquire before inspecting pending.json. Keep a single lease through
-        // recovery, pack allocation, or the entire save including pruning.
+        // recovery, pack allocation, or the entire commit.
         let writes_profile = loading
             || matches!(
                 cmd,
                 Command::QuickAdd(_)
                     | Command::Apply
-                    | Command::Restore(_)
                     | Command::SaveSettings(_)
-                    | Command::TakeSnapshot(_)
                     | Command::AcceptImport { .. }
+                    | Command::ImportBundle { .. }
             );
         let _profile = writes_profile
             .then(|| store::ProfileLock::acquire(&self.root))
@@ -380,7 +341,7 @@ impl Engine {
         } else {
             let s = self.state.clone().ok_or_else(changed)?;
             if self.root.join("pending.json").try_exists()? {
-                return Err(snapshot::recovery());
+                return Err(commit::recovery());
             }
             s
         };
@@ -402,7 +363,7 @@ impl Engine {
             Command::QuickAdd(value) => {
                 state.clean()?;
                 state.put(None, value, &mut warnings)?;
-                detail = state.apply(&self.root, self.ime.as_mut(), "快速添加前", &mut warnings)?;
+                detail = state.apply(&self.root, self.ime.as_mut(), &mut warnings)?;
             }
             Command::PreviewImport(req) => {
                 match &req.target {
@@ -483,6 +444,56 @@ impl Engine {
                 )?);
                 mutate = false;
             }
+            Command::ExportUdl { path, format } => {
+                if !state
+                    .view
+                    .capabilities
+                    .get(&Slot::Udl)
+                    .is_some_and(|c| c.readable)
+                {
+                    return Err(unsupported("无法读取词库文件"));
+                }
+                detail = Detail::Exported(import::export_udl(
+                    &self.root,
+                    &path,
+                    format,
+                    bytes(&state.image, Slot::Udl),
+                    &mut warnings,
+                )?);
+                mutate = false;
+            }
+            Command::ExportBundle { path } => {
+                detail = Detail::Exported(bundle::export(
+                    &self.root,
+                    &path,
+                    &state.table,
+                    &state.staged,
+                    &state.view.settings,
+                )?);
+                mutate = false;
+            }
+            Command::ImportBundle { path } => {
+                let imported = bundle::import(
+                    &self.root,
+                    &path,
+                    &state.table,
+                    &mut state.next,
+                    &state.staged,
+                    &mut warnings,
+                )?;
+                if imported.added_phrases > 0 {
+                    state.phrases(imported.table)?;
+                }
+                if imported.added_packs > 0 {
+                    state.packs(&self.root, imported.manifest)?;
+                }
+                store::save(&self.root.join("settings.json"), &imported.settings)?;
+                state.view.settings = imported.settings;
+                detail = Detail::BundleImported {
+                    phrases: imported.added_phrases,
+                    packs: imported.added_packs,
+                };
+            }
             Command::EnablePack { id, enabled } => {
                 let mut m = state.staged.as_ref().clone();
                 m.packs.get_mut(&id).ok_or_else(changed)?.enabled = enabled;
@@ -517,9 +528,6 @@ impl Engine {
                 state.set(Slot::History, Some(b));
             }
             Command::SaveSettings(s) => {
-                if s.keep_snapshots == 0 {
-                    return Err(invalid("需至少保留一个自动快照"));
-                }
                 let path = self.root.join("settings.json");
                 if store::load::<Settings>(&path)? != state.view.settings {
                     return Err(changed());
@@ -527,37 +535,7 @@ impl Engine {
                 store::save(&path, &s)?;
                 state.view.settings = s;
             }
-            Command::TakeSnapshot(label) => {
-                if fresh(self.ime.as_mut())? != state.base
-                    || Manifest::load(&self.root)? != *state.disk
-                {
-                    return Err(changed());
-                }
-                let image = state
-                    .base
-                    .iter()
-                    .filter(|(slot, _)| {
-                        state
-                            .view
-                            .capabilities
-                            .get(slot)
-                            .is_some_and(|c| c.readable)
-                    })
-                    .map(|(s, b)| (*s, b.clone()))
-                    .collect();
-                let info = snapshot::capture(&self.root, label, false, &image, &state.disk)?;
-                detail = Detail::Saved(info.id);
-                state.view.snapshots = std::iter::once(info)
-                    .chain(state.view.snapshots.iter().cloned())
-                    .collect();
-            }
-            Command::Restore(id) => {
-                state.restore(&self.root, id)?;
-                detail = state.apply(&self.root, self.ime.as_mut(), "恢复前", &mut warnings)?;
-            }
-            Command::Apply => {
-                detail = state.apply(&self.root, self.ime.as_mut(), "应用前", &mut warnings)?
-            }
+            Command::Apply => detail = state.apply(&self.root, self.ime.as_mut(), &mut warnings)?,
         }
         if mutate {
             state.view.revision = last.checked_add(1).ok_or_else(changed)?;

@@ -173,6 +173,14 @@ impl Shell {
                     )))
                     .child(button(
                         p,
+                        "export-udl",
+                        "导出词库  ﹀",
+                        Standard,
+                        ready && readable(v, Slot::Udl),
+                        cx.listener(|s, _, w, cx| s.present(Panel::Export(ExportKind::Udl), w, cx)),
+                    ))
+                    .child(button(
+                        p,
                         "import-pack",
                         "＋ 导入新词库",
                         Primary,

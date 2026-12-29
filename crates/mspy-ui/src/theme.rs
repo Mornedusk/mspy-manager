@@ -59,10 +59,8 @@ fn accent(system: Option<u32>, dark: bool) -> (u32, u32) {
 }
 
 pub fn material(settings: &Settings, a: Appearance, quick: bool) -> Backdrop {
-    if a.high_contrast || !a.transparency || !settings.backdrop {
+    if quick || a.high_contrast || !a.transparency || !settings.backdrop {
         Backdrop::Solid
-    } else if quick {
-        Backdrop::Acrylic
     } else {
         Backdrop::Mica
     }
@@ -152,6 +150,22 @@ mod tests {
         }
     }
     #[test]
+    fn only_main_window_uses_mica() {
+        let settings = Settings::default();
+        for dark in [false, true] {
+            let a = Appearance {
+                dark,
+                high_contrast: false,
+                transparency: true,
+                accent_rgb: None,
+                system_colors: None,
+            };
+            assert_eq!(material(&settings, a, true), Backdrop::Solid);
+            assert_eq!(material(&settings, a, false), Backdrop::Mica);
+            assert_eq!(palette(&settings, a).flyout.a, 1.);
+        }
+    }
+    #[test]
     fn contrast_mode_always_wins() {
         let a = Appearance {
             dark: false,
@@ -162,6 +176,7 @@ mod tests {
         };
         let settings = Settings::default();
         assert_eq!(material(&settings, a, true), Backdrop::Solid);
+        assert_eq!(material(&settings, a, false), Backdrop::Solid);
         let p = palette(&settings, a);
         assert!(p.dark && p.hc && p.solid == p.card);
     }

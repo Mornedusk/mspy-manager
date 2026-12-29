@@ -91,7 +91,10 @@ fn show_dialog(window: HWND, dialog: Dialog) -> Result<Option<PathBuf>> {
     let _active = ACTIVE
         .try_lock()
         .map_err(|_| Error::new(ErrorKind::Busy, "文件选择窗口已打开，请先完成当前操作。"))?;
-    let open = matches!(dialog, Dialog::ImportPhrases | Dialog::ImportPack);
+    let open = matches!(
+        dialog,
+        Dialog::ImportPhrases | Dialog::ImportPack | Dialog::ImportBundle
+    );
     let dat = filter(w!("微软拼音 (*.dat)"), w!("*.dat"));
     let txt = filter(w!("文本文件 (*.txt)"), w!("*.txt"));
     let rime = filter(w!("小狼毫 / Rime (*.yaml)"), w!("*.yaml"));
@@ -127,6 +130,35 @@ fn show_dialog(window: HWND, dialog: Dialog) -> Result<Option<PathBuf>> {
             vec![
                 filter(w!("Rime 短语表 (*.tsv)"), w!("*.tsv")),
                 filter(w!("Rime 短语表 (*.txt)"), w!("*.txt")),
+            ],
+        ),
+        Dialog::ExportUdlDat => (w!("导出微软拼音用户词库"), w!("dat"), vec![dat]),
+        Dialog::ExportUdlText => (w!("导出词库纯文本"), w!("txt"), vec![txt]),
+        Dialog::ExportUdlRime => (
+            w!("导出 Rime 词库表"),
+            w!("tsv"),
+            vec![
+                filter(w!("Rime 词库表 (*.tsv)"), w!("*.tsv")),
+                filter(w!("Rime 词库表 (*.txt)"), w!("*.txt")),
+            ],
+        ),
+        Dialog::ExportBundle => (
+            w!("导出完整迁移包"),
+            w!("mspy.json"),
+            vec![filter(
+                w!("MSPY 迁移包 (*.mspy.json;*.json)"),
+                w!("*.mspy.json;*.json"),
+            )],
+        ),
+        Dialog::ImportBundle => (
+            w!("导入完整迁移包"),
+            w!("mspy.json"),
+            vec![
+                filter(
+                    w!("MSPY 迁移包 (*.mspy.json;*.json)"),
+                    w!("*.mspy.json;*.json"),
+                ),
+                filter(w!("所有文件"), w!("*.*")),
             ],
         ),
     };

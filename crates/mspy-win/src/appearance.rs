@@ -71,6 +71,7 @@ pub fn appearance() -> Result<Appearance> {
 pub fn decorate(owner: WindowHandle<'_>, dark: bool, material: Backdrop) -> Result<Backdrop> {
     let window = hwnd(owner)?;
     let mode = BOOL::from(dark);
+    let corner = DWMWCP_ROUND;
     let requested = match material {
         Backdrop::Solid => DWMSBT_NONE,
         Backdrop::Mica => DWMSBT_MAINWINDOW,
@@ -79,13 +80,19 @@ pub fn decorate(owner: WindowHandle<'_>, dark: bool, material: Backdrop) -> Resu
     let mut actual = DWMSBT_NONE;
     let size = size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32;
     // SAFETY: the owner remains borrowed throughout these synchronous calls.
-    // DWM expects a 4-byte BOOL and a DWM_SYSTEMBACKDROP_TYPE respectively.
+    // DWM expects a 4-byte BOOL, DWM_WINDOW_CORNER_PREFERENCE and DWM_SYSTEMBACKDROP_TYPE.
     unsafe {
         let _ = DwmSetWindowAttribute(
             window,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&raw const mode).cast(),
             size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
         if DwmSetWindowAttribute(
             window,

@@ -87,7 +87,7 @@ impl Shell {
                             .child(caption(
                                 p,
                                 if can_clear {
-                                    "写入前自动创建可恢复的快照。".into()
+                                    CLEAR_NOTICE.into()
                                 } else {
                                     reason(v, Slot::History)
                                 },

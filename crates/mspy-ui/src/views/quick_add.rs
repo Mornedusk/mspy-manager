@@ -38,10 +38,11 @@ impl Shell {
             )
         } else {
             d.banner.as_ref().filter(|(_, warn)| *warn).map_or_else(
-                || "Enter 保存并生效  ·  Esc 关闭".into(),
+                || "回车换行（支持空行） · Ctrl+Enter / Ctrl+S 保存生效 · Esc 关闭".into(),
                 |(msg, _)| msg.clone(),
             )
         };
+        let len = self.value(TEXT, cx).encode_utf16().count();
         col()
             .flex_1()
             .gap(px(10.))
@@ -50,7 +51,12 @@ impl Shell {
             .child(
                 col()
                     .gap(px(4.))
-                    .child(caption(p, "短语内容"))
+                    .child(
+                        toolbar()
+                            .child(caption(p, "短语内容"))
+                            .child(grow())
+                            .child(caption(p, format!("{len} / {}", phrases::MAX_PHRASE_LEN))),
+                    )
                     .child(self.fields[TEXT].clone()),
             )
             .child(

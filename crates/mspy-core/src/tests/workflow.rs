@@ -239,7 +239,7 @@ fn profile_lease_blocks_competing_writers_and_releases_on_drop() {
     r.run(Command::Load);
     let preview = r.preview(Target::NewPack("A".into()), Format::Rime, "测试\tce shi");
     let lease = store::ProfileLock::acquire(&r.root()).unwrap();
-    r.fail(Command::TakeSnapshot("busy".into()), ErrorKind::Busy);
+    r.fail(Command::QuickAdd(phrase("a", "一", 1)), ErrorKind::Busy);
     r.fail(Command::SaveSettings(Settings::default()), ErrorKind::Busy);
     r.fail(
         Command::AcceptImport {
@@ -283,17 +283,14 @@ fn unrelated_history_update_survives_udp_apply_and_refreshes_base() {
         value: value.clone(),
     });
     r.replace(Slot::History, history());
-    r.fail(Command::TakeSnapshot("stale".into()), ErrorKind::Changed);
     let reply = r.run(Command::Apply);
     assert_eq!(reply.view.history_bytes, Some(history().len() as u64));
     assert!(reply.view.dirty.is_empty());
-    assert_eq!(reply.view.snapshots[0].slots, [Slot::Udp]);
     assert_eq!(r.read(Slot::History), history());
     assert_eq!(
         udp::decode(&r.read(Slot::Udp)).unwrap().rows[0].value,
         value
     );
-    r.run(Command::TakeSnapshot("fresh".into()));
     assert_eq!(r.run(Command::ClearHistory).view.dirty, [Slot::History]);
 }
 
@@ -310,51 +307,9 @@ fn independent_udp_edits_refresh_rows_after_pack_apply() {
 }
 
 #[test]
-fn clock_rollback_keeps_the_just_created_backup_restorable() {
-    let mut r = Rig::new(&[]);
-    r.run(Command::Load);
-    r.run(Command::SaveSettings(Settings {
-        keep_snapshots: 1,
-        ..Settings::default()
-    }));
-    let first = r.run(Command::QuickAdd(phrase("a", "一", 1)));
-    let old = first.view.snapshots[0].id;
-    let path = r.root().join(format!("snapshots/{}/manifest.json", old.0));
-    let mut record: serde_json::Value = store::read(&path).unwrap();
-    record["info"]["unix_ms"] = u64::MAX.into();
-    store::save(&path, &record).unwrap();
-    let before = r.read(Slot::Udp);
-    let second = r.run(Command::QuickAdd(phrase("b", "二", 1)));
-    let Detail::Applied { backup, .. } = second.detail else {
-        panic!()
-    };
-    assert_eq!(second.view.snapshots.len(), 1);
-    assert_eq!(second.view.snapshots[0].id, backup);
-    assert_ne!(backup, old);
-    r.run(Command::Restore(backup));
-    assert_eq!(r.read(Slot::Udp), before);
-}
-
-#[test]
-fn corrupt_history_is_skipped_but_corrupt_pending_recovery_blocks_load() {
+fn corrupt_pending_recovery_blocks_load() {
     let mut r = Rig::new(&[(Slot::Udp, udp_bytes())]);
     r.run(Command::Load);
-    let Detail::Saved(id) = r.run(Command::TakeSnapshot("old".into())).detail else {
-        panic!()
-    };
-    let path = r.root().join(format!("snapshots/{}/manifest.json", id.0));
-    fs::write(&path, b"invalid").unwrap();
-    r.restart();
-    let loaded = r.run(Command::Load);
-    assert_eq!(loaded.view.phrases.len(), 1);
-    assert!(loaded.view.snapshots.is_empty());
-    assert!(
-        loaded
-            .warnings
-            .iter()
-            .any(|s| s.contains(&id.0.to_string()))
-    );
-    assert!(path.exists());
     let pending = r.root().join("pending.json");
     fs::write(&pending, b"invalid").unwrap();
     r.fail(Command::Load, ErrorKind::RecoveryRequired);
@@ -362,30 +317,20 @@ fn corrupt_history_is_skipped_but_corrupt_pending_recovery_blocks_load() {
 }
 
 #[test]
-fn pending_backup_is_protected_and_its_manifest_is_required() {
+fn pending_write_blocks_commands_and_invalid_generation_blocks_recovery() {
     let mut r = Rig::new(&[]);
     r.run(Command::Load);
-    let previous = r
-        .run(Command::QuickAdd(phrase("a", "一", 1)))
-        .view
-        .snapshots[0]
-        .id;
+    r.run(Command::QuickAdd(phrase("a", "一", 1)));
     r.disk.0.lock().unwrap().failure = Some(1);
     r.fail(
         Command::QuickAdd(phrase("b", "二", 1)),
         ErrorKind::RecoveryRequired,
     );
-    let journal: serde_json::Value = store::read(&r.root().join("pending.json")).unwrap();
-    let backup = SnapshotId(journal["backup"].as_u64().unwrap());
-    let lease = store::ProfileLock::acquire(&r.root()).unwrap();
-    let kept = snapshot::list(&r.root(), Some(1), Some(previous), &mut vec![]).unwrap();
-    assert_eq!(kept.len(), 2);
-    assert!(kept.iter().any(|s| s.id == backup));
-    drop(lease);
-    let path = r
-        .root()
-        .join(format!("snapshots/{}/manifest.json", backup.0));
-    fs::write(path, b"invalid").unwrap();
+    r.fail(Command::Apply, ErrorKind::RecoveryRequired);
+    let path = r.root().join("pending.json");
+    let mut journal: serde_json::Value = store::read(&path).unwrap();
+    journal["staged"]["generation"] = 99.into();
+    store::save(&path, &journal).unwrap();
     r.restart();
     r.fail(Command::Load, ErrorKind::RecoveryRequired);
     assert!(r.root().join("pending.json").exists());
@@ -533,54 +478,46 @@ fn tombstones_count_toward_capacity() {
     assert_eq!(rig.read(Slot::Udl), bytes.as_ref());
 }
 #[test]
-fn quick_add_snapshot_and_absence_restore() {
+fn quick_add_normalizes_and_commits_immediately() {
     let mut r = Rig::new(&[]);
     r.run(Command::Load);
-    let Detail::Saved(id) = r.run(Command::TakeSnapshot("manual".into())).detail else {
-        panic!()
-    };
     let reply = r.run(Command::QuickAdd(phrase(" ZTest ", "短语", 1)));
     assert!(reply.view.dirty.is_empty());
     assert_eq!(reply.view.phrases[0].phrase.code, "ztest");
-    assert_eq!(reply.view.snapshots.len(), 2);
-    let Detail::Applied { backup, .. } = r.run(Command::Restore(id)).detail else {
+    let Detail::Applied { report } = reply.detail else {
         panic!()
     };
-    assert!(r.disk.read().unwrap()[&Slot::Udp].is_none());
-    assert_eq!(r.run(Command::Restore(backup)).view.phrases.len(), 1);
+    assert_eq!(report.reload, Reload::Pending);
+    assert_eq!(
+        udp::decode(&r.read(Slot::Udp)).unwrap().rows[0].value.code,
+        "ztest"
+    );
+    assert!(!r.root().join("pending.json").exists());
 }
 #[test]
-fn settings_and_retention_preserve_manual() {
+fn settings_persist_across_restart() {
     let mut r = Rig::new(&[]);
     let first = r.run(Command::Load).view;
     let settings = Settings {
-        keep_snapshots: 1,
         theme: Theme::Dark,
         ..Settings::default()
     };
     let view = r.run(Command::SaveSettings(settings.clone())).view;
     assert!(Arc::ptr_eq(&view.phrases, &first.phrases));
-    r.run(Command::TakeSnapshot("manual".into()));
-    r.run(Command::QuickAdd(phrase("a", "一", 1)));
-    r.run(Command::QuickAdd(phrase("b", "二", 1)));
     r.restart();
     let view = r.run(Command::Load).view;
-    assert_eq!(view.snapshots.len(), 2);
-    assert!(view.snapshots.iter().any(|s| s.label == "manual"));
     assert_eq!(view.settings, settings);
 }
 #[test]
-fn clearing_history_stages_and_is_recoverable() {
+fn clearing_history_is_staged_until_apply() {
     let mut r = Rig::new(&[(Slot::History, history())]);
     assert_eq!(r.run(Command::Load).view.history_bytes, Some(5180));
     assert_eq!(r.run(Command::ClearHistory).view.dirty, [Slot::History]);
     assert_eq!(r.read(Slot::History), history());
-    let Detail::Applied { backup, .. } = r.run(Command::Apply).detail else {
-        panic!()
-    };
+    let reply = r.run(Command::Apply);
+    assert!(matches!(reply.detail, Detail::Applied { .. }));
+    assert!(reply.view.dirty.is_empty());
     assert_eq!(r.read(Slot::History).len(), 5120);
-    r.run(Command::Restore(backup));
-    assert_eq!(r.read(Slot::History), history());
 }
 #[test]
 fn mixed_failure_requires_explicit_recovery() {
@@ -635,15 +572,9 @@ fn changed_live_preimage_no_overwrite_and_quick_add_atomic_failure() {
     assert_eq!(r.run(Command::Discard).view.phrases.len(), 1);
 }
 #[test]
-fn invalid_storage_and_corrupt_snapshot_fail_closed() {
+fn invalid_storage_schema_fails_closed() {
     let mut r = Rig::new(&[(Slot::Udp, udp_bytes())]);
     r.run(Command::Load);
-    let Detail::Saved(id) = r.run(Command::TakeSnapshot("manual".into())).detail else {
-        panic!()
-    };
-    let path = r.root().join(format!("snapshots/{}/udp.bin", id.0));
-    fs::write(path, [0; 118]).unwrap();
-    r.fail(Command::Restore(id), ErrorKind::BadFormat);
     fs::write(
         r.root().join("manifest.json"),
         br#"{"schema":2,"data":{"generation":0,"packs":{},"hashes":{},"ownership":[]}}"#,
@@ -875,6 +806,138 @@ fn native_magic_target_and_limits() {
         ErrorKind::Invalid,
     );
 }
+#[test]
+fn export_staged_udl_and_preview_native_and_rime_files() {
+    let mut r = Rig::new(&[(Slot::Udl, one())]);
+    r.run(Command::Load);
+    r.pack("A", "银行\tyin hang");
+    let revision = r.rev;
+    for (format, name) in [
+        (Format::MsDat, "words.dat"),
+        (Format::Text, "words.txt"),
+        (Format::Rime, "words.tsv"),
+    ] {
+        let path = r.dir.join(name);
+        let reply = r.run(Command::ExportUdl {
+            format,
+            path: path.clone(),
+        });
+        assert!(matches!(reply.detail, Detail::Exported(2)));
+        assert_eq!(reply.view.revision, revision);
+        assert_eq!(reply.view.dirty, [Slot::Udl]);
+        assert!(reply.view.packs_dirty);
+        if format == Format::Text {
+            assert_eq!(fs::read_to_string(path).unwrap(), "测试\n银行\n");
+            continue;
+        }
+        if format == Format::Rime {
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "测试\tce shi\n银行\tyin hang\n"
+            );
+        }
+        let Detail::Preview(p) = r
+            .run(Command::PreviewImport(ImportRequest {
+                path,
+                format: Format::Auto,
+                target: Target::NewPack("Round trip".into()),
+            }))
+            .detail
+        else {
+            panic!()
+        };
+        assert_eq!((p.accepted, p.rejected, p.ambiguous), (2, 0, 0));
+        assert_eq!(p.sample, ["测试\tce shi", "银行\tyin hang"]);
+        r.run(Command::CancelImport(p.token));
+    }
+    assert_eq!(r.read(Slot::Udl), one());
+    assert_eq!(r.disk.0.lock().unwrap().commits, 0);
+}
+
+#[test]
+fn export_udl_counts_only_active_rows_and_preserves_native_bytes() {
+    let mut bytes = one();
+    bytes[0x240b] = 0xaa;
+    bytes[0x243b] = 0xee;
+    let mut r = Rig::new(&[(Slot::Udl, bytes.clone())]);
+    r.run(Command::Load);
+    let path = r.dir.join("out");
+    for format in [Format::MsDat, Format::Text, Format::Rime] {
+        let reply = r.run(Command::ExportUdl {
+            format,
+            path: path.clone(),
+        });
+        assert!(matches!(reply.detail, Detail::Exported(0)));
+        let out = fs::read(&path).unwrap();
+        if format == Format::MsDat {
+            assert_eq!(out, bytes);
+        } else {
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn missing_udl_exports_a_valid_empty_native_file_without_canceling_preview() {
+    let mut r = Rig::new(&[]);
+    r.run(Command::Load);
+    let p = r.preview(Target::NewPack("A".into()), Format::Rime, "测试\tce shi");
+    let path = r.dir.join("empty.dat");
+    let reply = r.run(Command::ExportUdl {
+        path: path.clone(),
+        format: Format::MsDat,
+    });
+    assert!(matches!(reply.detail, Detail::Exported(0)));
+    assert!(
+        udl::decode(&fs::read(path).unwrap())
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_eq!(r.accept(p.token, false).view.packs.len(), 1);
+}
+
+#[test]
+fn export_udl_rejects_unsafe_paths_unsupported_formats_and_unreadable_data() {
+    let mut r = Rig::new(&[]);
+    r.run(Command::Load);
+    for path in [
+        r.root().join("settings.json"),
+        r.dir.join("ChsPinyinUDL.dat"),
+    ] {
+        r.fail(
+            Command::ExportUdl {
+                path,
+                format: Format::MsDat,
+            },
+            ErrorKind::Denied,
+        );
+    }
+    let path = r.dir.join("out");
+    fs::write(&path, b"original").unwrap();
+    for format in [Format::Auto, Format::Scel, Format::SogouText] {
+        r.fail(
+            Command::ExportUdl {
+                path: path.clone(),
+                format,
+            },
+            ErrorKind::Unsupported,
+        );
+    }
+    r.replace(Slot::Udl, vec![1, 2, 3]);
+    assert!(!r.run(Command::Load).view.capabilities[&Slot::Udl].readable);
+    for format in [Format::MsDat, Format::Text, Format::Rime] {
+        r.fail(
+            Command::ExportUdl {
+                path: path.clone(),
+                format,
+            },
+            ErrorKind::Unsupported,
+        );
+    }
+    assert_eq!(fs::read(path).unwrap(), b"original");
+}
+
 #[test]
 fn export_formats_and_destination_restrictions() {
     let mut r = Rig::new(&[]);

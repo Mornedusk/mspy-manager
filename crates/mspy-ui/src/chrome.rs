@@ -5,7 +5,7 @@ use raw_window_handle::HasWindowHandle;
 
 pub fn options(quick: bool, cx: &App) -> WindowOptions {
     let dimensions = if quick {
-        size(px(420.), px(252.))
+        size(px(440.), px(332.))
     } else {
         size(px(1040.), px(720.))
     };
@@ -39,7 +39,7 @@ pub fn options(quick: bool, cx: &App) -> WindowOptions {
         is_resizable: !quick,
         is_minimizable: !quick,
         window_background: if quick {
-            WindowBackgroundAppearance::Transparent
+            WindowBackgroundAppearance::Opaque
         } else {
             WindowBackgroundAppearance::MicaBackdrop
         },

@@ -275,3 +275,44 @@ pub(crate) fn export(
     store::atomic(path, &bytes)?;
     Ok(selected.rows.len())
 }
+
+pub(crate) fn export_udl(
+    root: &Path,
+    path: &Path,
+    fmt: Format,
+    data: Option<&[u8]>,
+    warnings: &mut Vec<String>,
+) -> Result<usize> {
+    store::external(root, path)?;
+    let table = data.map(udl::decode).transpose()?.unwrap_or_default();
+    let active = table.rows.iter().filter(|r| r.active);
+    match fmt {
+        Format::MsDat => {
+            // Keep the validated native bytes, including learning data and inactive rows.
+            match data {
+                Some(raw) => store::atomic(path, raw)?,
+                None => store::atomic(path, &table.encode(Some(codec::now()?))?)?,
+            }
+            Ok(active.count())
+        }
+        Format::Text | Format::Rime => {
+            if fmt == Format::Text {
+                warnings.push("纯文本不保留读音".into());
+            }
+            let mut text = String::new();
+            let mut count = 0;
+            for row in active {
+                text.push_str(&row.key.text);
+                if fmt == Format::Rime {
+                    text.push('\t');
+                    text.push_str(&row.key.word()?.syllables.join(" "));
+                }
+                text.push('\n');
+                count += 1;
+            }
+            store::atomic(path, text.as_bytes())?;
+            Ok(count)
+        }
+        _ => Err(unsupported("请选择明确的词库导出格式")),
+    }
+}

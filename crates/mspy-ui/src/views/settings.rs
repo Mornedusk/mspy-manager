@@ -27,7 +27,6 @@ impl Shell {
         let p = self.p;
         let ready = !self.busy(cx);
         let settings = &v.settings;
-        let keep = settings.keep_snapshots;
         let themes = [Theme::System, Theme::Light, Theme::Dark];
         let index = themes
             .iter()
@@ -54,7 +53,7 @@ impl Shell {
             .child(setting(
                 p,
                 "透明背景",
-                "主窗口使用云母，快速添加使用亚克力。",
+                "主窗口使用 Windows 11 云母效果。",
                 toggle(
                     p,
                     "material",
@@ -93,46 +92,31 @@ impl Shell {
                     cx.listener(|s, _, _, cx| s.save_setting(cx, |v| v.tray = !v.tray)),
                 ),
             ));
-        let retention = card(p).child(setting(
+        let migration = card(p).child(setting(
             p,
-            "保留自动快照",
-            "5–100 份，不影响手动快照。",
+            "整包备份与换机迁移",
+            "将本软件维护的全部自定义短语、词库包（含启停状态）与应用设置导出为单个 .mspy.json 文件，在新电脑导入即可继续使用。",
             row()
-                .gap(px(12.))
-                .child(
-                    button(
-                        p,
-                        "less",
-                        "−",
-                        Standard,
-                        ready && keep > 5,
-                        cx.listener(|s, _, _, cx| {
-                            s.save_setting(cx, |v| {
-                                v.keep_snapshots = v.keep_snapshots.saturating_sub(1).max(5)
-                            })
-                        }),
-                    )
-                    .aria_label("减少自动快照"),
-                )
-                .child(format!("{keep} 份"))
-                .child(
-                    button(
-                        p,
-                        "more",
-                        "＋",
-                        Standard,
-                        ready && keep < 100,
-                        cx.listener(|s, _, _, cx| {
-                            s.save_setting(cx, |v| {
-                                v.keep_snapshots = v.keep_snapshots.saturating_add(1).min(100)
-                            })
-                        }),
-                    )
-                    .aria_label("增加自动快照"),
-                ),
+                .gap(px(8.))
+                .child(button(
+                    p,
+                    "export-bundle",
+                    "导出迁移包",
+                    Primary,
+                    ready,
+                    cx.listener(|s, _, w, cx| s.choose(Dialog::ExportBundle, None, w, cx)),
+                ))
+                .child(button(
+                    p,
+                    "import-bundle",
+                    "导入迁移包",
+                    Standard,
+                    ready,
+                    cx.listener(|s, _, w, cx| s.choose(Dialog::ImportBundle, None, w, cx)),
+                )),
         ));
         let diagnostics = card(p).children(Slot::ALL.into_iter().map(|slot| {
-            let read = v.capabilities.get(&slot).is_some_and(|c| c.readable);
+            let read = readable(v, slot);
             let write = writable(v, slot);
             let label = match slot {
                 Slot::Udp => "自定义短语  UDP",
@@ -175,12 +159,12 @@ impl Shell {
                 .flex_1()
                 .gap(px(12.))
                 .overflow_y_scroll()
+                .child(heading("数据迁移"))
+                .child(migration)
                 .child(heading("外观"))
                 .child(appearance)
                 .child(heading("快捷与托盘"))
                 .child(shortcut)
-                .child(heading("备份策略"))
-                .child(retention)
                 .child(heading("系统与协议诊断"))
                 .child(diagnostics),
         )

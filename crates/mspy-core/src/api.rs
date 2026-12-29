@@ -118,9 +118,6 @@ pub struct RowId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PackId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct SnapshotId(pub u64);
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Phrase {
     pub code: String,
@@ -161,15 +158,6 @@ pub struct Pack {
     pub contributed: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Snapshot {
-    pub id: SnapshotId,
-    pub unix_ms: u64,
-    pub label: String,
-    pub slots: Vec<Slot>,
-    pub bytes: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     System,
@@ -183,7 +171,6 @@ pub struct Settings {
     pub backdrop: bool,
     pub tray: bool,
     pub quick_add_hotkey: bool,
-    pub keep_snapshots: u16,
 }
 
 impl Default for Settings {
@@ -193,7 +180,6 @@ impl Default for Settings {
             backdrop: true,
             tray: false,
             quick_add_hotkey: true,
-            keep_snapshots: 20,
         }
     }
 }
@@ -214,7 +200,6 @@ pub struct ViewData {
     pub phrases: Arc<[PhraseRow]>,
     pub packs: Arc<[Pack]>,
     pub candidates: Arc<[Candidate]>,
-    pub snapshots: Arc<[Snapshot]>,
     pub history_bytes: Option<u64>,
     pub settings: Settings,
 }
@@ -284,6 +269,16 @@ pub enum Command {
         format: Format,
         selection: Option<Vec<RowId>>,
     },
+    ExportUdl {
+        path: PathBuf,
+        format: Format,
+    },
+    ExportBundle {
+        path: PathBuf,
+    },
+    ImportBundle {
+        path: PathBuf,
+    },
     EnablePack {
         id: PackId,
         enabled: bool,
@@ -295,8 +290,6 @@ pub enum Command {
     Block(Candidate),
     ClearHistory,
     SaveSettings(Settings),
-    TakeSnapshot(String),
-    Restore(SnapshotId),
     Apply,
 }
 
@@ -304,16 +297,10 @@ pub enum Command {
 pub enum Detail {
     None,
     Preview(Preview),
-    Words {
-        pack: PackId,
-        rows: Arc<[Word]>,
-    },
+    Words { pack: PackId, rows: Arc<[Word]> },
     Exported(usize),
-    Saved(SnapshotId),
-    Applied {
-        backup: SnapshotId,
-        report: CommitReport,
-    },
+    BundleImported { phrases: usize, packs: usize },
+    Applied { report: CommitReport },
 }
 
 #[derive(Clone, Debug)]

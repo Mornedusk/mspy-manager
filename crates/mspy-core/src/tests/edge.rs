@@ -153,3 +153,127 @@ fn scel_trailing_zero_padding_tolerated() {
     assert_eq!(batch.words[0].0.text, "测试");
     assert_eq!(batch.words[0].0.weight, Some(42));
 }
+
+#[test]
+fn bundle_round_trip_preserves_multiline_phrases_packs_and_settings() {
+    struct MemIme(Image);
+    impl LiveIme for MemIme {
+        fn read(&mut self) -> Result<Image> {
+            Ok(self.0.clone())
+        }
+        fn commit(&mut self, _: &Image, changes: &Image) -> Result<CommitReport> {
+            for (s, b) in changes {
+                self.0.insert(*s, b.clone());
+            }
+            Ok(CommitReport {
+                reload: Reload::Pending,
+                warning: None,
+            })
+        }
+    }
+    let empty_image = || -> Image { Slot::ALL.into_iter().map(|s| (s, None)).collect() };
+    let dir = std::env::temp_dir().join(format!("mspy-bundle-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let root_a = dir.join("pc-a");
+    let root_b = dir.join("pc-b");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+    let pack_src = dir.join("pack.txt");
+    fs::write(&pack_src, "测试\n银行\n").unwrap();
+    let bundle_path = dir.join("backup.mspy.json");
+
+    let mut a = Engine::new(root_a, Box::new(MemIme(empty_image())));
+    let r = a.execute(0, Command::Load).unwrap();
+    let r = a
+        .execute(
+            r.view.revision,
+            Command::PutPhrase {
+                id: None,
+                value: phrase("para", "第一行\n\n第二行", 1),
+            },
+        )
+        .unwrap();
+    let prev = a
+        .execute(
+            r.view.revision,
+            Command::PreviewImport(ImportRequest {
+                path: pack_src,
+                format: Format::Auto,
+                target: Target::NewPack("常用词库".into()),
+            }),
+        )
+        .unwrap();
+    let Detail::Preview(p) = prev.detail else {
+        panic!("expected preview");
+    };
+    let r = a
+        .execute(
+            prev.view.revision,
+            Command::AcceptImport {
+                token: p.token,
+                policy: ConflictPolicy::KeepExisting,
+                allow_ambiguous: false,
+            },
+        )
+        .unwrap();
+    let r = a
+        .execute(
+            r.view.revision,
+            Command::SaveSettings(Settings {
+                theme: Theme::Dark,
+                backdrop: false,
+                tray: true,
+                quick_add_hotkey: true,
+            }),
+        )
+        .unwrap();
+    let exported = a
+        .execute(
+            r.view.revision,
+            Command::ExportBundle {
+                path: bundle_path.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(exported.detail, Detail::Exported(2)));
+
+    let mut b = Engine::new(root_b, Box::new(MemIme(empty_image())));
+    let r = b.execute(0, Command::Load).unwrap();
+    let imported = b
+        .execute(
+            r.view.revision,
+            Command::ImportBundle {
+                path: bundle_path.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        imported.detail,
+        Detail::BundleImported {
+            phrases: 1,
+            packs: 1
+        }
+    ));
+    assert_eq!(imported.view.phrases.len(), 1);
+    assert_eq!(imported.view.phrases[0].phrase.text, "第一行\n\n第二行");
+    assert_eq!(imported.view.packs.len(), 1);
+    assert_eq!(imported.view.packs[0].name, "常用词库");
+    assert_eq!(imported.view.settings.theme, Theme::Dark);
+    assert!(imported.view.settings.tray);
+
+    // Re-importing the exact same bundle is idempotent
+    let again = b
+        .execute(
+            imported.view.revision,
+            Command::ImportBundle { path: bundle_path },
+        )
+        .unwrap();
+    assert!(matches!(
+        again.detail,
+        Detail::BundleImported {
+            phrases: 0,
+            packs: 0
+        }
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}

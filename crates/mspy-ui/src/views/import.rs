@@ -1,6 +1,36 @@
 use super::*;
 use raw_window_handle::HasWindowHandle;
 use std::path::Path;
+
+impl ExportKind {
+    fn formats(self) -> &'static [(&'static str, Dialog, Format)] {
+        match self {
+            Self::Phrases => &[
+                ("微软拼音  ·  .dat", Dialog::ExportDat, Format::MsDat),
+                ("搜狗短语  ·  TXT", Dialog::ExportSogou, Format::SogouText),
+                ("Rime  ·  TSV", Dialog::ExportRime, Format::Rime),
+                ("纯文本  ·  TXT", Dialog::ExportText, Format::Text),
+            ],
+            Self::Udl => &[
+                ("微软拼音词库  ·  .dat", Dialog::ExportUdlDat, Format::MsDat),
+                ("Rime 词库  ·  .tsv", Dialog::ExportUdlRime, Format::Rime),
+                ("纯文本词表  ·  .txt", Dialog::ExportUdlText, Format::Text),
+            ],
+        }
+    }
+    fn command(self, dialog: Dialog, path: PathBuf) -> Option<Command> {
+        let &(_, _, format) = self.formats().iter().find(|(_, d, _)| *d == dialog)?;
+        Some(match self {
+            Self::Phrases => Command::ExportPhrases {
+                path,
+                format,
+                selection: None,
+            },
+            Self::Udl => Command::ExportUdl { path, format },
+        })
+    }
+}
+
 impl Shell {
     pub(super) fn choose(
         &mut self,
@@ -33,8 +63,11 @@ impl Shell {
                         s.picking = false;
                         // A forwarded launch or quit can replace the panel.
                         let active = match dialog {
-                            Dialog::ImportPack | Dialog::ImportPhrases => s.panel.is_none(),
-                            _ => matches!(s.panel, Some(Panel::Export)),
+                            Dialog::ImportPack
+                            | Dialog::ImportPhrases
+                            | Dialog::ImportBundle
+                            | Dialog::ExportBundle => s.panel.is_none(),
+                            _ => matches!(s.panel, Some(Panel::Export(_))),
                         };
                         if !active {
                             return;
@@ -53,7 +86,7 @@ impl Shell {
             });
         })
     }
-    fn picked(
+    pub(super) fn picked(
         &mut self,
         dialog: Dialog,
         update: Option<PackId>,
@@ -81,21 +114,18 @@ impl Shell {
                     let target = update.map_or(Target::Phrases, Target::UpdatePack);
                     self.preview(path, target, cx)
                 }
+                Dialog::ExportBundle => {
+                    self.submit(Command::ExportBundle { path }, cx);
+                }
+                Dialog::ImportBundle => {
+                    self.submit(Command::ImportBundle { path }, cx);
+                }
                 _ => {
-                    let format = match dialog {
-                        Dialog::ExportDat => Format::MsDat,
-                        Dialog::ExportSogou => Format::SogouText,
-                        Dialog::ExportRime => Format::Rime,
-                        _ => Format::Text,
-                    };
-                    self.submit(
-                        Command::ExportPhrases {
-                            path,
-                            format,
-                            selection: None,
-                        },
-                        cx,
-                    );
+                    if let Some(Panel::Export(kind)) = self.panel
+                        && let Some(command) = kind.command(dialog, path)
+                    {
+                        self.submit(command, cx);
+                    }
                 }
             },
         }
@@ -144,34 +174,29 @@ impl Shell {
                     )),
             )
     }
-    pub(super) fn export_panel(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn export_panel(&self, kind: ExportKind, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.p;
         let enabled = !self.busy(cx);
-        modal(p, "导出全部短语")
-            .child(caption(
-                p,
+        let (title, description) = match kind {
+            ExportKind::Phrases => (
+                "导出全部短语",
                 "选择文件格式，导出当前短语（包含已暂存的更改）。",
-            ))
-            .children(
-                [
-                    ("微软拼音  ·  .dat", Dialog::ExportDat),
-                    ("搜狗短语  ·  TXT", Dialog::ExportSogou),
-                    ("Rime  ·  TSV", Dialog::ExportRime),
-                    ("纯文本  ·  TXT", Dialog::ExportText),
-                ]
-                .into_iter()
-                .map(|(label, kind)| {
-                    button(
-                        p,
-                        label,
-                        label,
-                        Standard,
-                        enabled,
-                        cx.listener(move |s, _, w, cx| s.choose(kind, None, w, cx)),
-                    )
-                    .justify_start()
-                }),
-            )
+            ),
+            ExportKind::Udl => ("导出词库", "选择文件格式，导出当前微软拼音用户词库。"),
+        };
+        modal(p, title)
+            .child(caption(p, description))
+            .children(kind.formats().iter().map(|&(label, dialog, _)| {
+                button(
+                    p,
+                    label,
+                    label,
+                    Standard,
+                    enabled,
+                    cx.listener(move |s, _, w, cx| s.choose(dialog, None, w, cx)),
+                )
+                .justify_start()
+            }))
             .child(toolbar().justify_end().child(button(
                 p,
                 "cancel",
@@ -323,5 +348,38 @@ impl Shell {
                     )),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn export_dialogs_only_dispatch_for_their_own_panel() {
+        let path = PathBuf::from("out");
+        for (dialog, expected) in [
+            (Dialog::ExportUdlDat, Format::MsDat),
+            (Dialog::ExportUdlRime, Format::Rime),
+            (Dialog::ExportUdlText, Format::Text),
+        ] {
+            assert!(matches!(
+                ExportKind::Udl.command(dialog, path.clone()),
+                Some(Command::ExportUdl { format, .. }) if format == expected
+            ));
+            assert!(ExportKind::Phrases.command(dialog, path.clone()).is_none());
+        }
+        for (dialog, expected) in [
+            (Dialog::ExportDat, Format::MsDat),
+            (Dialog::ExportSogou, Format::SogouText),
+            (Dialog::ExportRime, Format::Rime),
+            (Dialog::ExportText, Format::Text),
+        ] {
+            assert!(matches!(
+                ExportKind::Phrases.command(dialog, path.clone()),
+                Some(Command::ExportPhrases { format, selection: None, .. }) if format == expected
+            ));
+            assert!(ExportKind::Udl.command(dialog, path.clone()).is_none());
+        }
     }
 }

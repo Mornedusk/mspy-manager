@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const MAX_PHRASE_LEN: usize = 500;
+
 pub(super) fn validate(code: &str, text: &str, rank: u16) -> Result<Phrase, &'static str> {
     let code = code.trim().to_ascii_lowercase();
     if code.is_empty()
@@ -9,8 +11,8 @@ pub(super) fn validate(code: &str, text: &str, rank: u16) -> Result<Phrase, &'st
     {
         return Err("输入码限 1–64 个英文字母，不能以 u 或 v 开头。");
     }
-    if text.is_empty() || text.contains('\0') || text.encode_utf16().count() > 64 {
-        return Err("短语须为 1–64 个 UTF-16 单元，不能包含空字符。");
+    if text.is_empty() || text.contains('\0') || text.encode_utf16().count() > MAX_PHRASE_LEN {
+        return Err("短语须为 1–500 个字符，不能包含空字符。");
     }
     if !(1..=9).contains(&rank) {
         return Err("候选位应为 1 到 9。");
@@ -69,7 +71,7 @@ impl Shell {
                     "导出  ﹀",
                     Standard,
                     ready && !v.phrases.is_empty(),
-                    cx.listener(|s, _, w, cx| s.present(Panel::Export, w, cx)),
+                    cx.listener(|s, _, w, cx| s.present(Panel::Export(ExportKind::Phrases), w, cx)),
                 )),
         );
         if !write {
@@ -306,9 +308,18 @@ impl Shell {
                     .gap(px(6.))
                     .child(toolbar().child("短语内容").child(grow()).child(caption(
                         p,
-                        format!("{} / 64", self.value(TEXT, cx).encode_utf16().count()),
+                        format!(
+                            "{} / {MAX_PHRASE_LEN}",
+                            self.value(TEXT, cx).encode_utf16().count()
+                        ),
                     )))
-                    .child(self.fields[TEXT].clone()),
+                    .child(self.fields[TEXT].clone())
+                    .when(self.value(TEXT, cx).encode_utf16().count() > 64, |c| {
+                        c.child(caption(
+                            p,
+                            "超过 64 字时微软拼音引擎可正常输出，仅 Windows 原生设置页会截断显示。",
+                        ))
+                    }),
             )
             .when(self.draft_dirty(cx) && self.error.is_none(), |m| {
                 m.when_some(validation.err(), |m, err| {
@@ -367,8 +378,9 @@ mod tests {
             }
         );
         assert!(validate("vabc", "字", 1).is_err());
-        assert!(validate("x", &"🚀".repeat(33), 1).is_err());
-        assert!(validate("x", &"🚀".repeat(32), 9).is_ok());
+        assert!(validate("x", "第一段\n\n第二段", 1).is_ok());
+        assert!(validate("x", &"🚀".repeat(251), 1).is_err());
+        assert!(validate("x", &"🚀".repeat(250), 9).is_ok());
         assert!(validate("x", "字", 0).is_err())
     }
 }

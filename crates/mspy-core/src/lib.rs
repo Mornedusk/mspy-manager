@@ -2,13 +2,14 @@
 
 mod annotate;
 mod api;
+mod bundle;
 mod codec;
+mod commit;
 mod engine;
 mod import;
 mod merge;
 mod packs;
 mod search;
-mod snapshot;
 mod store;
 #[cfg(test)]
 mod tests;

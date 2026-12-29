@@ -368,9 +368,21 @@ impl Driver {
                         self.words = Some((pack, rows));
                         None
                     }
+                    Detail::Exported(n) if matches!(command, Command::ExportBundle { .. }) => {
+                        Some(format!("已导出完整迁移包（含 {n} 项短语与词库包）"))
+                    }
+                    Detail::Exported(n) if matches!(command, Command::ExportUdl { .. }) => {
+                        Some(format!("已导出 {n} 条词库词条"))
+                    }
                     Detail::Exported(n) => Some(format!("已导出 {n} 条短语")),
-                    Detail::Saved(_) => Some("快照已创建".into()),
-                    Detail::Applied { report, .. } => {
+                    Detail::BundleImported { phrases, packs } => Some(if phrases + packs > 0 {
+                        format!(
+                            "已导入 {phrases} 条短语与 {packs} 个词库包，点击「立即生效」写入输入法。"
+                        )
+                    } else {
+                        "迁移包中的短语与词库包均已存在，已同步应用设置。".into()
+                    }),
+                    Detail::Applied { report } => {
                         warning |= report.warning.is_some() || report.reload != Reload::Observed;
                         notices.extend(report.warning);
                         Some(
@@ -435,7 +447,6 @@ pub enum Source {
     Phrases(Arc<[PhraseRow]>, bool),
     Words(Arc<[Word]>),
     Candidates(Arc<[Candidate]>, Slot),
-    Snapshots(Arc<[Snapshot]>),
 }
 impl Source {
     fn filter(self, query: &str) -> Vec<usize> {
@@ -462,11 +473,6 @@ impl Source {
                         .then_some(i)
                     })
                     .collect()
-            }
-            Self::Snapshots(rows) => {
-                let mut ids: Vec<_> = (0..rows.len()).collect();
-                ids.sort_unstable_by_key(|i| std::cmp::Reverse((rows[*i].unix_ms, rows[*i].id)));
-                ids
             }
         }
     }
@@ -582,14 +588,6 @@ pub(crate) fn fixture(
             slot: Slot::Pinned,
             code: None,
             rank: None,
-        }]
-        .into(),
-        snapshots: vec![Snapshot {
-            id: SnapshotId(1),
-            unix_ms: 0,
-            label: "安全备份".into(),
-            slots: Slot::ALL.to_vec(),
-            bytes: 4096,
         }]
         .into(),
         history_bytes: Some(128),
