@@ -1,57 +1,70 @@
 use super::*;
 use std::path::Path;
 
+mod sqlite;
+
 #[test]
-fn missing_staged_payload_aborts_before_commit() {
+fn another_session_invalidates_cached_compilation() {
     let mut r = Rig::new(&[]);
     r.run(Command::Load);
     let id = r.pack("A", "测试\tce shi");
-    fs::remove_file(r.root().join(format!("packs/{}/1.jsonl", id.0))).unwrap();
-    r.fail(Command::Apply, ErrorKind::Io);
+    let mut other = Engine::new(r.root(), Box::new(r.disk.clone()));
+    let view = other.execute(0, Command::Load).unwrap().view;
+    assert_eq!(view.dirty, [Slot::Udl]);
+    other
+        .execute(view.revision, Command::UninstallPack(id))
+        .unwrap();
+    r.fail(Command::Apply, ErrorKind::Changed);
     assert_eq!(r.disk.0.lock().unwrap().commits, 0);
-    assert!(!r.root().join("pending.json").exists());
+    assert!(r.run(Command::Discard).view.packs.is_empty());
 }
 
 #[test]
-fn corrupt_payload_blocks_uninstall_and_preserves_live_bytes() {
-    let mut r = Rig::new(&[]);
-    r.run(Command::Load);
-    let id = r.pack("A", "测试\tce shi");
-    r.run(Command::Apply);
-    let live = r.read(Slot::Udl);
-    fs::write(r.root().join(format!("packs/{}/1.jsonl", id.0)), b"damaged").unwrap();
-    r.fail(Command::UninstallPack(id), ErrorKind::BadFormat);
-    assert_eq!(r.read(Slot::Udl), live);
-}
-
-#[test]
-fn native_import_keeps_header_and_hidden_rows() {
+fn live_hidden_and_double_key_records_survive_ordinary_edits() {
     let mut input = udp_bytes();
     input[12] = 42;
     input[40] = 0xfe;
     input[77] = 1;
-    let mut r = Rig::new(&[]);
-    r.run(Command::Load);
-    let p = r.preview(Target::Phrases, Format::MsDat, &input);
-    assert_eq!(p.accepted, 1);
-    assert!(r.accept(p.token, false).view.phrases.is_empty());
-    r.run(Command::Apply);
-    let out = r.read(Slot::Udp);
-    input[32..40].copy_from_slice(&out[32..40]);
-    assert_eq!(input, out);
+    let mut table = udp::decode(&input).unwrap();
+    input[77] = 0;
+    input.splice(84..84, [97, 0, 0, 0]);
+    input[70] = 20;
+    input[72] = 36;
+    input[24] = 122;
+    table.rows.extend(udp::decode(&input).unwrap().rows);
+    let raw = table.encode(None).unwrap().unwrap();
+    let mut r = Rig::new(&[(Slot::Udp, raw.to_vec())]);
+    let view = r.run(Command::Load).view;
+    assert!(view.phrases.is_empty() && view.dirty.is_empty());
+    r.run(Command::QuickAdd(phrase("a", "短语", 1)));
+    let mut out = udp::decode(&r.read(Slot::Udp)).unwrap();
+    out.rows.remove(0);
+    let mut bytes = out.encode(None).unwrap().unwrap().to_vec();
+    bytes[32..40].copy_from_slice(&raw[32..40]);
+    assert_eq!(bytes, raw.as_ref());
 }
+
 #[test]
-fn no_op_import_and_delete_last_phrase() {
+fn seed_once_deduplicate_cross_group_and_delete_last_phrase() {
     let mut r = Rig::new(&[(Slot::Udp, udp_bytes())]);
     let v = r.run(Command::Load).view;
+    assert_eq!(v.phrase_groups.len(), 2);
+    assert_eq!(v.phrase_groups[1].source, SourceKind::System);
+    assert_eq!(v.phrase_groups[1].priority, 20);
+    assert_eq!(v.phrase_groups[1].name, "系统原有短语");
     let p = r.preview(Target::Phrases, Format::MsDat, udp_bytes());
-    assert_eq!(p.duplicates, 1);
     let after = r.accept(p.token, false).view;
     assert!(after.dirty.is_empty());
-    assert!(Arc::ptr_eq(&v.phrases, &after.phrases));
+    assert_eq!(after.phrase_groups[2].source, SourceKind::MsDat);
+    assert_eq!(after.phrases.len(), 2);
     assert!(matches!(r.run(Command::Apply).detail, Detail::None));
     assert_eq!(r.disk.0.lock().unwrap().commits, 0);
+    r.run(Command::UninstallPack(after.phrase_groups[2].id));
     r.run(Command::DeletePhrases(vec![v.phrases[0].id]));
+    r.restart();
+    let v = r.run(Command::Load).view;
+    assert_eq!(v.dirty, [Slot::Udp]);
+    assert!(v.phrases.is_empty());
     r.run(Command::Apply);
     assert!(r.disk.read().unwrap()[&Slot::Udp].is_none());
 }
@@ -63,7 +76,8 @@ fn weight_order_and_reviewed_replacement() {
     let v = r.accept(p.token, false).view;
     assert_eq!(v.phrases[0].phrase, phrase("a", "乙", 1));
     assert_eq!(v.phrases[1].phrase, phrase("a", "甲", 2));
-    let p = r.preview(Target::Phrases, Format::Text, "a=丙");
+    let group = v.phrases[0].group_id;
+    let p = r.preview(Target::UpdatePack(group), Format::Text, "a=甲\na=丙");
     assert_eq!(p.conflicts, 1);
     let v2 = r
         .run(Command::AcceptImport {
@@ -72,8 +86,10 @@ fn weight_order_and_reviewed_replacement() {
             policy: ConflictPolicy::Replace,
         })
         .view;
-    assert_eq!(v2.phrases[0].id, v.phrases[0].id);
+    assert_eq!(v2.phrases.len(), 1);
+    assert_eq!(v2.phrases[0].group_id, group);
     assert_eq!(v2.phrases[0].phrase.text, "丙");
+    assert_eq!(v2.phrase_groups[1].revision, 2);
 }
 
 #[test]
@@ -141,6 +157,7 @@ struct Rig {
 }
 impl Drop for Rig {
     fn drop(&mut self) {
+        self.restart();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -259,17 +276,15 @@ fn profile_lease_blocks_competing_writers_and_releases_on_drop() {
 }
 
 #[test]
-fn pack_update_skips_an_existing_immutable_revision() {
+fn pack_update_advances_revision_in_place() {
     let mut r = Rig::new(&[]);
     r.run(Command::Load);
     let id = r.pack("A", "测试\tce shi");
     r.run(Command::Apply);
-    let path = r.root().join(format!("packs/{}/2.jsonl", id.0));
-    fs::write(&path, b"reserved").unwrap();
     let p = r.preview(Target::UpdatePack(id), Format::Rime, "银行\tyin hang");
-    assert_eq!(r.accept(p.token, false).view.packs[0].revision, 3);
+    assert_eq!(r.accept(p.token, false).view.packs[0].revision, 2);
     r.run(Command::Apply);
-    assert_eq!(fs::read(path).unwrap(), b"reserved");
+    assert!(!r.live_words().contains_key("测试"));
     assert!(r.live_words().contains_key("银行"));
 }
 
@@ -279,6 +294,7 @@ fn unrelated_history_update_survives_udp_apply_and_refreshes_base() {
     r.run(Command::Load);
     let value = phrase("ms", "短语", 2);
     r.run(Command::PutPhrase {
+        group: None,
         id: None,
         value: value.clone(),
     });
@@ -301,9 +317,10 @@ fn independent_udp_edits_refresh_rows_after_pack_apply() {
     r.pack("A", "测试\tce shi");
     r.replace(Slot::Udp, udp_bytes());
     let reply = r.run(Command::Apply);
-    assert_eq!(reply.view.phrases[0].phrase.code, "ztestms");
-    r.run(Command::QuickAdd(phrase("a", "一", 1)));
-    assert_eq!(udp::decode(&r.read(Slot::Udp)).unwrap().rows.len(), 2);
+    assert!(reply.view.phrases.is_empty());
+    assert_eq!(reply.view.dirty, [Slot::Udp]);
+    assert_eq!(r.read(Slot::Udp), udp_bytes());
+    r.fail(Command::QuickAdd(phrase("a", "一", 1)), ErrorKind::Busy);
 }
 
 #[test]
@@ -329,7 +346,7 @@ fn pending_write_blocks_commands_and_invalid_generation_blocks_recovery() {
     r.fail(Command::Apply, ErrorKind::RecoveryRequired);
     let path = r.root().join("pending.json");
     let mut journal: serde_json::Value = store::read(&path).unwrap();
-    journal["staged"]["generation"] = 99.into();
+    journal["generation"] = 99.into();
     store::save(&path, &journal).unwrap();
     r.restart();
     r.fail(Command::Load, ErrorKind::RecoveryRequired);
@@ -342,6 +359,7 @@ fn auto_rime_round_trip_preserves_equals_in_first_phrase() {
     r.run(Command::Load);
     let value = phrase("ms", "a=b", 3);
     r.run(Command::PutPhrase {
+        group: None,
         id: None,
         value: value.clone(),
     });
@@ -467,14 +485,11 @@ fn tombstones_count_toward_capacity() {
     let mut rig = Rig::new(&[(Slot::Udl, bytes.to_vec())]);
     rig.run(Command::Load);
     let p = rig.preview(Target::NewPack("A".into()), Format::Text, "银行");
-    rig.fail(
-        Command::AcceptImport {
-            token: p.token,
-            allow_ambiguous: false,
-            policy: ConflictPolicy::KeepExisting,
-        },
-        ErrorKind::Invalid,
-    );
+    let reply = rig.accept(p.token, false);
+    assert_eq!(reply.view.packs[0].words, 1);
+    assert_eq!(reply.view.packs[0].contributed, 0);
+    assert!(reply.view.dirty.is_empty());
+    assert!(reply.warnings.iter().any(|w| w.contains("前 0 词")));
     assert_eq!(rig.read(Slot::Udl), bytes.as_ref());
 }
 #[test]
@@ -525,6 +540,7 @@ fn mixed_failure_requires_explicit_recovery() {
     r.run(Command::Load);
     r.run(Command::ClearHistory);
     r.run(Command::PutPhrase {
+        group: None,
         id: None,
         value: phrase("a", "一", 1),
     });
@@ -538,7 +554,7 @@ fn mixed_failure_requires_explicit_recovery() {
     assert!(!r.root().join("pending.json").exists());
 }
 #[test]
-fn completed_write_recovers_manifest() {
+fn completed_write_recovers_sqlite_ownership() {
     let mut r = Rig::new(&[]);
     r.run(Command::Load);
     let id = r.pack("pack", "测试\tce shi");
@@ -554,16 +570,14 @@ fn completed_write_recovers_manifest() {
     assert!(r.live_words().is_empty());
 }
 #[test]
-fn changed_live_preimage_no_overwrite_and_quick_add_atomic_failure() {
+fn changed_live_preimage_no_overwrite_and_quick_add_persists() {
     let mut r = Rig::new(&[]);
     r.run(Command::Load);
     r.disk.0.lock().unwrap().failure = Some(0);
     r.fail(Command::QuickAdd(phrase("a", "一", 1)), ErrorKind::Io);
-    assert!(r.run(Command::Load).view.phrases.is_empty());
-    r.run(Command::PutPhrase {
-        id: None,
-        value: phrase("a", "一", 1),
-    });
+    let v = r.run(Command::Discard).view;
+    assert_eq!(v.dirty, [Slot::Udp]);
+    assert_eq!(v.phrases.len(), 1);
     r.fail(Command::Load, ErrorKind::Busy);
     r.fail(Command::QuickAdd(phrase("b", "二", 1)), ErrorKind::Busy);
     r.replace(Slot::Udp, udp_bytes());
@@ -575,11 +589,10 @@ fn changed_live_preimage_no_overwrite_and_quick_add_atomic_failure() {
 fn invalid_storage_schema_fails_closed() {
     let mut r = Rig::new(&[(Slot::Udp, udp_bytes())]);
     r.run(Command::Load);
-    fs::write(
-        r.root().join("manifest.json"),
-        br#"{"schema":2,"data":{"generation":0,"packs":{},"hashes":{},"ownership":[]}}"#,
-    )
-    .unwrap();
+    rusqlite::Connection::open(r.root().join("library.db"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version=2")
+        .unwrap();
     r.fail(Command::Load, ErrorKind::Unsupported);
 }
 #[test]
@@ -675,10 +688,11 @@ fn rime_column_order_import_tables_and_preview_tokens() {
     let Detail::Words { rows, .. } = r.run(Command::BrowsePack(v.packs[0].id)).detail else {
         panic!()
     };
-    assert_eq!(rows[0].weight, Some(100));
+    assert_eq!(rows[0].word.weight, Some(100));
     let p = r.preview(Target::Phrases, Format::Auto, "短语\tduanyu\t3");
     let stale = r.rev;
     r.run(Command::PutPhrase {
+        group: None,
         id: None,
         value: phrase("a", "一", 1),
     });
@@ -738,8 +752,8 @@ fn scel_grouped_and_truncated() {
     let Detail::Words { rows, .. } = r.run(Command::BrowsePack(v.packs[0].id)).detail else {
         panic!()
     };
-    assert_eq!(rows[1].syllables, ["ce", "shi"]);
-    assert_eq!(rows[1].weight, Some(35));
+    assert_eq!(rows[1].word.syllables, ["ce", "shi"]);
+    assert_eq!(rows[1].word.weight, Some(35));
     b.pop();
     bad_import(
         &mut r,
@@ -901,10 +915,7 @@ fn missing_udl_exports_a_valid_empty_native_file_without_canceling_preview() {
 fn export_udl_rejects_unsafe_paths_unsupported_formats_and_unreadable_data() {
     let mut r = Rig::new(&[]);
     r.run(Command::Load);
-    for path in [
-        r.root().join("settings.json"),
-        r.dir.join("ChsPinyinUDL.dat"),
-    ] {
+    for path in [r.root().join("library.db"), r.dir.join("ChsPinyinUDL.dat")] {
         r.fail(
             Command::ExportUdl {
                 path,
@@ -943,6 +954,7 @@ fn export_formats_and_destination_restrictions() {
     let mut r = Rig::new(&[]);
     r.run(Command::Load);
     r.run(Command::PutPhrase {
+        group: None,
         id: None,
         value: phrase("ceshi", "测试", 3),
     });
@@ -970,7 +982,7 @@ fn export_formats_and_destination_restrictions() {
         }
     }
     for path in [
-        r.root().join("settings.json"),
+        r.root().join("library.db"),
         r.dir.join(Path::new("ChsPinyinUDL.dat")),
     ] {
         r.fail(

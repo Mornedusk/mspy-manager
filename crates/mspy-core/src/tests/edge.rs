@@ -5,6 +5,10 @@ fn stable_search_over_one_hundred_thousand_rows() {
     let mut rows = vec![
         PhraseRow {
             id: RowId(1),
+            group_id: PackId(1),
+            group_source: SourceKind::Manual,
+            group_name: "自建短语".into(),
+            enabled: true,
             phrase: phrase("s", "短语", 1),
             conflict: false
         };
@@ -65,7 +69,7 @@ fn stable_udp_tie_order() {
             .collect::<Vec<_>>(),
         ["1", "3", "0", "2"]
     );
-    assert_eq!(table.view().iter().filter(|r| r.conflict).count(), 2);
+    assert_eq!(table.rows.iter().filter(|r| r.value.code == "z").count(), 2);
 }
 #[test]
 fn out_of_order_buckets_rejected_even_with_correct_histogram() {
@@ -95,7 +99,7 @@ fn rime_stem_and_percentage_weight_accepted() {
             target: Target::NewPack("雾凇测试".into()),
         },
         1,
-        &udp::Table::default(),
+        PartitionKind::Dict,
     )
     .unwrap();
     let _ = fs::remove_dir_all(&dir);
@@ -145,7 +149,7 @@ fn scel_trailing_zero_padding_tolerated() {
             target: Target::NewPack("搜狗填充测试".into()),
         },
         2,
-        &udp::Table::default(),
+        PartitionKind::Dict,
     )
     .unwrap();
     let _ = fs::remove_dir_all(&dir);
@@ -188,6 +192,7 @@ fn bundle_round_trip_preserves_multiline_phrases_packs_and_settings() {
         .execute(
             r.view.revision,
             Command::PutPhrase {
+                group: None,
                 id: None,
                 value: phrase("para", "第一行\n\n第二行", 1),
             },
@@ -275,5 +280,6 @@ fn bundle_round_trip_preserves_multiline_phrases_packs_and_settings() {
             packs: 0
         }
     ));
+    drop((a, b));
     let _ = fs::remove_dir_all(&dir);
 }

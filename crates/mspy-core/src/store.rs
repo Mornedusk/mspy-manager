@@ -122,19 +122,6 @@ pub(crate) fn external(root: &Path, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-// Only the manifest publishes the revision. A failed write can leave an
-// unreferenced file, but its name will never be reused.
-pub(crate) fn atomic_new(path: &Path, bytes: &[u8]) -> Result<bool> {
-    let mut file = match File::create_new(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(true)
-}
-
 pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_file_name(format!(
@@ -179,13 +166,6 @@ pub(crate) fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     regular(path)?;
     parse(&bounded(path, 128 * 1024 * 1024)?)
-}
-pub(crate) fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    if path.try_exists()? {
-        read(path)
-    } else {
-        Ok(T::default())
-    }
 }
 pub(crate) fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     atomic(path, &serialize(value)?)

@@ -1,6 +1,6 @@
 use crate::{
     codec::{self, ih, pinned, udp},
-    packs::Manifest,
+    db::{Db, Owners},
     *,
 };
 use std::{collections::HashSet, path::Path};
@@ -8,22 +8,22 @@ use std::{collections::HashSet, path::Path};
 pub struct Engine {
     root: PathBuf,
     ime: Box<dyn LiveIme>,
+    connection: Option<rusqlite::Connection>,
     state: Option<State>,
     preview: Option<import::Batch>,
     token: u64,
 }
 
-// A command works on a cheap clone. Publish it only on success, including
-// QuickAdd, so failed validation or a failed commit cannot leave a draft.
 #[derive(Clone)]
 struct State {
     view: ViewData,
     base: Image,
     image: Image,
-    disk: Arc<Manifest>,
-    staged: Arc<Manifest>,
+    base_udp_table: Arc<udp::Table>,
     table: Arc<udp::Table>,
-    next: u64,
+    ownership: Arc<Owners>,
+    data_version: i64,
+    capacity_warning: Option<String>,
 }
 fn get(image: &Image, s: Slot) -> Option<&Bytes> {
     image.get(&s).and_then(Option::as_ref)
@@ -43,82 +43,108 @@ fn fresh(ime: &mut dyn LiveIme) -> Result<Image> {
 }
 
 impl State {
-    fn load(root: &Path, ime: &mut dyn LiveIme, warnings: &mut Vec<String>) -> Result<Self> {
-        let base = fresh(ime)?;
-        commit::recover(root, &base)?;
-        let disk = Arc::new(Manifest::load(root)?);
-        let view = ViewData {
+    fn load(db: &Db<'_>, base: Image, warnings: &mut Vec<String>) -> Result<Self> {
+        let mut view = ViewData {
             revision: 0,
             dirty: vec![],
             packs_dirty: false,
             capabilities: Default::default(),
+            phrase_groups: Arc::default(),
             phrases: Arc::default(),
-            packs: disk.list(),
+            packs: Arc::default(),
             candidates: Arc::default(),
-            history_bytes: None,
-            settings: store::load(&root.join("settings.json"))?,
+            history_bytes: bytes(&base, Slot::History).map(|b| b.len() as u64),
+            settings: db.settings()?,
         };
+        let mut candidates = Vec::new();
+        let mut table = udp::Table::default();
+        for (&slot, value) in &base {
+            let cap = codec::capability(slot, value.as_deref());
+            if cap.readable
+                && let Some(data) = value
+            {
+                match slot {
+                    Slot::Udp => {
+                        table = udp::decode(data)?;
+                        let hidden = table.rows.iter().filter(|r| r.preserved()).count();
+                        if hidden > 0 {
+                            warnings.push(format!("已保留 {hidden} 条隐藏或特殊短语"));
+                        }
+                    }
+                    Slot::Pinned | Slot::Deleted => {
+                        candidates.extend(pinned::decode(slot, data)?.rows)
+                    }
+                    _ => {}
+                }
+            }
+            view.capabilities.insert(slot, cap);
+        }
+        db.bootstrap(view.capabilities[&Slot::Udp].readable.then_some(&table))?;
+        view.candidates = candidates.into();
         let mut state = Self {
             view,
-            image: Image::new(),
-            base: Image::new(),
-            staged: disk.clone(),
-            disk,
-            next: 0,
+            image: base.clone(),
+            base,
+            base_udp_table: Arc::new(table),
             table: Arc::default(),
+            ownership: Arc::default(),
+            data_version: db.version()?,
+            capacity_warning: None,
         };
-        state.refresh_live(base, warnings);
+        state.rebuild(db, PartitionKind::Phrase, warnings)?;
+        state.rebuild(db, PartitionKind::Dict, warnings)?;
         Ok(state)
     }
-    // After a commit only external edits differ from the staged image. Keep
-    // existing row IDs elsewhere and isolate unreadable slots as on load.
-    fn refresh_live(&mut self, live: Image, warnings: &mut Vec<String>) {
-        for (&slot, value) in &live {
-            if self.image.get(&slot) == Some(value) {
-                continue;
-            }
-            let b = value.as_deref();
-            let mut cap = codec::capability(slot, b);
-            let result = if slot == Slot::Udl && cap.readable {
-                merge::refresh(Arc::make_mut(&mut self.staged), b).map(|count| {
-                    if count > 0 {
-                        warnings.push(format!("已保护 {count} 个有学习或删除记录的词条"));
-                    }
-                    self.view.packs = self.staged.list();
-                })
-            } else {
-                let show = cap.readable || slot == Slot::History;
-                self.update_rows(slot, if show { b } else { None })
-            };
-            if let Err(e) = result {
-                cap = Capability {
-                    readable: false,
-                    writable: false,
-                    reason: Some(e.message),
-                };
-            }
-            if slot == Slot::Udp && cap.readable {
-                let hidden = self.table.rows.iter().filter(|r| r.hidden).count();
-                if hidden > 0 {
-                    warnings.push(format!("已保留 {hidden} 条隐藏短语"));
+    fn rebuild(
+        &mut self,
+        db: &Db<'_>,
+        kind: PartitionKind,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut packs = db.list_partitions(kind)?;
+        match kind {
+            PartitionKind::Phrase => {
+                self.view.phrase_groups = packs.into();
+                self.view.phrases = db.list_all_phrases()?.into();
+                if !self.view.capabilities[&Slot::Udp].writable {
+                    return Ok(());
                 }
+                let table = merge::compile_udp(&self.base_udp_table, &self.view.phrases)?;
+                let raw = table.encode(None)?;
+                let image = if raw.as_ref() == get(&self.base, Slot::Udp) {
+                    get(&self.base, Slot::Udp).cloned()
+                } else {
+                    table.encode(Some(store::millis()? / 1000))?
+                };
+                self.table = Arc::new(table);
+                self.set(Slot::Udp, image);
                 if self
-                    .table
-                    .rows
+                    .view
+                    .phrases
                     .iter()
-                    .any(|r| r.value.text.encode_utf16().count() > 64)
+                    .any(|r| r.phrase.text.encode_utf16().count() > 64)
                 {
                     warnings.push("包含超过 Windows 设置 64 单元限制的短语".into());
                 }
             }
-            self.view.capabilities.insert(slot, cap);
+            PartitionKind::Dict => {
+                if self.view.capabilities[&Slot::Udl].writable {
+                    let plan =
+                        merge::compile_udl(db, &mut packs, get(&self.base, Slot::Udl), warnings)?;
+                    self.capacity_warning = plan.capacity_warning;
+                    warnings.extend(self.capacity_warning.iter().cloned());
+                    self.ownership = Arc::new(plan.ownership);
+                    self.set(Slot::Udl, plan.bytes);
+                    self.view.packs_dirty = self.view.dirty.contains(&Slot::Udl);
+                }
+                self.view.packs = packs.into();
+            }
         }
-        self.base = live;
-        self.image = self.base.clone();
+        Ok(())
     }
     fn clean(&self) -> Result<()> {
         if self.view.packs_dirty || !self.view.dirty.is_empty() {
-            return Err(Error::new(ErrorKind::Busy, "请先应用或放弃暂存更改"));
+            return Err(Error::new(ErrorKind::Busy, "请先应用待同步的更改"));
         }
         Ok(())
     }
@@ -136,71 +162,7 @@ impl State {
             .filter(|s| self.image.get(s) != self.base.get(s))
             .collect();
     }
-    fn phrases(&mut self, table: udp::Table) -> Result<()> {
-        self.writable(Slot::Udp)?;
-        if table.rows == self.table.rows {
-            return Ok(());
-        }
-        let image = table.encode(Some(store::millis()? / 1000))?;
-        self.set(Slot::Udp, image);
-        self.view.phrases = table.view();
-        self.table = Arc::new(table);
-        Ok(())
-    }
-    fn put(&mut self, id: Option<RowId>, value: Phrase, warnings: &mut Vec<String>) -> Result<()> {
-        self.writable(Slot::Udp)?;
-        let value = udp::normalize(value)?;
-        if value.text.encode_utf16().count() > 64 {
-            warnings.push("短语超过 Windows 设置的 64 单元限制".into())
-        }
-        let mut table = self.table.as_ref().clone();
-        if let Some(id) = id
-            && !table.rows.iter().any(|r| r.id == id && !r.hidden)
-        {
-            return Err(changed());
-        }
-        for row in &table.rows {
-            if Some(row.id) == id || row.value.code != value.code {
-                continue;
-            }
-            if row.value.rank == value.rank || (row.first.is_none() && row.value.text == value.text)
-            {
-                return Err(Error::new(
-                    ErrorKind::Conflict,
-                    "短语重复或该编码的候选位置已被占用",
-                ));
-            }
-        }
-        let now = codec::now()?;
-        if let Some(id) = id {
-            let row = table
-                .rows
-                .iter_mut()
-                .find(|r| r.id == id)
-                .ok_or_else(changed)?;
-            if row.value == value {
-                return Ok(());
-            }
-            *row = udp::create(id, value, Some(row), now)?;
-        } else {
-            self.next += 1;
-            table
-                .rows
-                .push(udp::create(RowId(self.next), value, None, now)?);
-        }
-        table.sort();
-        self.phrases(table)
-    }
-    fn packs(&mut self, root: &Path, mut desired: Manifest) -> Result<()> {
-        self.writable(Slot::Udl)?;
-        let new = merge::plan(root, &self.disk, &mut desired, get(&self.base, Slot::Udl))?;
-        self.set(Slot::Udl, new);
-        self.view.packs_dirty =
-            desired.packs != self.disk.packs || desired.hashes != self.disk.hashes;
-        self.view.packs = desired.list();
-        self.staged = Arc::new(desired);
-        Ok(())
-    }
+
     fn remove(&mut self, ids: Vec<RowId>) -> Result<()> {
         let ids: HashSet<_> = ids.into_iter().collect();
         if ids.len()
@@ -240,39 +202,15 @@ impl State {
             .collect();
         Ok(())
     }
-    fn update_rows(&mut self, slot: Slot, b: Option<&[u8]>) -> Result<()> {
-        match slot {
-            Slot::Udp => {
-                let table = b.map(udp::decode).transpose()?.unwrap_or_default();
-                self.next = table.rows.len() as u64;
-                self.view.phrases = table.view();
-                self.table = Arc::new(table);
-            }
-            Slot::Pinned | Slot::Deleted => {
-                let mut rows: Vec<_> = self
-                    .view
-                    .candidates
-                    .iter()
-                    .filter(|r| r.slot != slot)
-                    .cloned()
-                    .collect();
-                if let Some(bytes) = b {
-                    rows.extend(pinned::decode(slot, bytes)?.rows);
-                }
-                rows.sort_by_key(|r| r.slot);
-                self.view.candidates = rows.into();
-            }
-            Slot::History => self.view.history_bytes = b.map(|a| a.len() as u64),
-            Slot::Udl => {}
-        }
-        Ok(())
-    }
+
     fn apply(
         &mut self,
         root: &Path,
+        conn: &mut rusqlite::Connection,
         ime: &mut dyn LiveIme,
         warnings: &mut Vec<String>,
     ) -> Result<Detail> {
+        warnings.extend(self.capacity_warning.iter().cloned());
         if self.clean().is_ok() {
             return Ok(Detail::None);
         }
@@ -288,14 +226,31 @@ impl State {
             }
             changes.insert(slot, b.clone());
         }
-        let mut staged = self.staged.as_ref().clone();
-        staged.generation = self.disk.generation.checked_add(1).ok_or_else(changed)?;
-        let (report, live) = commit::commit(root, ime, &self.base, &changes, &self.disk, &staged)?;
-        self.staged = Arc::new(staged);
-        self.disk = self.staged.clone();
-        self.refresh_live(live, warnings);
-        self.view.dirty.clear();
-        self.view.packs_dirty = false;
+
+        let db = Db::begin(conn)?;
+        if self.data_version != db.version()? {
+            return Err(changed());
+        }
+        let (report, live) = commit::commit(root, db, ime, &self.base, &changes, &self.ownership)?;
+        if live == self.image {
+            self.base = live;
+            if changes.contains_key(&Slot::Udp) {
+                // Use the published header timestamp for future byte comparisons.
+                self.base_udp_table = Arc::new(
+                    bytes(&self.base, Slot::Udp)
+                        .map(udp::decode)
+                        .transpose()?
+                        .unwrap_or_default(),
+                );
+            }
+            self.view.dirty.clear();
+            self.view.packs_dirty = false;
+        } else {
+            // Refresh even unrelated slots changed by Windows during commit.
+            let db = Db::begin(conn)?;
+            *self = Self::load(&db, live, warnings)?;
+            db.commit()?;
+        }
         Ok(Detail::Applied { report })
     }
 }
@@ -305,6 +260,7 @@ impl Engine {
         Self {
             root,
             ime,
+            connection: None,
             state: None,
             preview: None,
             token: 0,
@@ -317,64 +273,110 @@ impl Engine {
         }
         let mut warnings = Vec::new();
         let loading = matches!(cmd, Command::Load | Command::Discard);
-        // Acquire before inspecting pending.json. Keep a single lease through
-        // recovery, pack allocation, or the entire commit.
-        let writes_profile = loading
-            || matches!(
-                cmd,
-                Command::QuickAdd(_)
-                    | Command::Apply
-                    | Command::SaveSettings(_)
-                    | Command::AcceptImport { .. }
-                    | Command::ImportBundle { .. }
-            );
-        let _profile = writes_profile
-            .then(|| store::ProfileLock::acquire(&self.root))
-            .transpose()?;
-        let mut state = if loading {
+        let quick = matches!(cmd, Command::QuickAdd(_));
+        let apply = matches!(cmd, Command::Apply) || quick;
+        let _profile = store::ProfileLock::acquire(&self.root)?;
+        let live = if loading {
             if matches!(cmd, Command::Load)
-                && let Some(s) = &self.state
+                && let Some(state) = &self.state
             {
-                s.clean()?;
+                state.clean()?;
             }
-            State::load(&self.root, self.ime.as_mut(), &mut warnings)?
+            let live = fresh(self.ime.as_mut())?;
+            let mut conn = db::open(&self.root)?;
+            commit::recover(&self.root, Db::begin(&mut conn)?, &live)?;
+            self.connection = Some(conn);
+            Some(live)
         } else {
-            let s = self.state.clone().ok_or_else(changed)?;
             if self.root.join("pending.json").try_exists()? {
                 return Err(commit::recovery());
             }
-            s
+            None
+        };
+        let conn = self.connection.as_mut().ok_or_else(changed)?;
+        let db = Db::begin(conn)?;
+        let mut state = if let Some(live) = live {
+            State::load(&db, live, &mut warnings)?
+        } else {
+            let state = self.state.clone().ok_or_else(changed)?;
+            // Reject stale views if another process committed between commands.
+            if state.data_version != db.version()? {
+                return Err(changed());
+            }
+            state
         };
         let mut detail = Detail::None;
         let mut mutate = true;
+        let mut rebuild = None;
         match cmd {
-            Command::Load | Command::Discard => {}
-            Command::PutPhrase { id, value } => state.put(id, value, &mut warnings)?,
+            Command::Load | Command::Discard | Command::Apply => {}
+            Command::CreatePartition { kind, name } => {
+                db.create_partition(kind, &name, SourceKind::Manual)?;
+                rebuild = Some(kind);
+            }
+            Command::RenamePartition { id, name } => {
+                db.rename_partition(id, &name)?;
+                rebuild = Some(db.kind(id)?);
+            }
+            Command::MovePartition { id, up } => {
+                db.move_partition(id, up)?;
+                rebuild = Some(db.kind(id)?);
+            }
+            Command::EnablePack { id, enabled } => {
+                db.set_partition_enabled(id, enabled)?;
+                rebuild = Some(db.kind(id)?);
+            }
+            Command::UninstallPack(id) => {
+                rebuild = Some(db.kind(id)?);
+                db.delete_partition(id)?;
+            }
+            Command::PutPhrase { id, group, value } => {
+                db.put_phrase(id, group, value)?;
+                rebuild = Some(PartitionKind::Phrase);
+            }
             Command::DeletePhrases(ids) => {
-                state.writable(Slot::Udp)?;
-                let mut ids: HashSet<_> = ids.into_iter().collect();
-                let mut table = state.table.as_ref().clone();
-                table.rows.retain(|r| r.hidden || !ids.remove(&r.id));
-                if !ids.is_empty() {
-                    return Err(changed());
-                }
-                state.phrases(table)?;
+                db.delete_phrases(ids)?;
+                rebuild = Some(PartitionKind::Phrase);
             }
             Command::QuickAdd(value) => {
                 state.clean()?;
-                state.put(None, value, &mut warnings)?;
-                detail = state.apply(&self.root, self.ime.as_mut(), &mut warnings)?;
+                state.writable(Slot::Udp)?;
+                db.put_phrase(None, None, value)?;
+                rebuild = Some(PartitionKind::Phrase);
+            }
+            Command::PutWord {
+                pack,
+                id,
+                text,
+                code,
+                weight,
+            } => {
+                let (word, ambiguous) = annotate::annotate(&text, code.as_deref(), weight)?;
+                if ambiguous {
+                    warnings.push("已自动注音，请核对多音字读音".into());
+                }
+                db.put_word(pack, id, word)?;
+                rebuild = Some(PartitionKind::Dict);
+            }
+            Command::DeleteWords { pack, ids } => {
+                db.delete_words(pack, ids)?;
+                rebuild = Some(PartitionKind::Dict);
+            }
+            Command::BrowsePack(pack) => {
+                detail = Detail::Words {
+                    pack,
+                    rows: db.list_dict_words(pack)?.into(),
+                };
+                mutate = false;
             }
             Command::PreviewImport(req) => {
-                match &req.target {
-                    Target::Phrases => state.writable(Slot::Udp)?,
-                    Target::UpdatePack(id) if !state.staged.packs.contains_key(id) => {
-                        return Err(changed());
-                    }
-                    _ => state.writable(Slot::Udl)?,
-                }
+                let kind = match &req.target {
+                    Target::Phrases | Target::NewPhraseGroup(_) => PartitionKind::Phrase,
+                    Target::NewPack(_) => PartitionKind::Dict,
+                    Target::UpdatePack(id) => db.kind(*id)?,
+                };
                 self.token = self.token.checked_add(1).ok_or_else(changed)?;
-                let batch = import::parse(req, self.token, &state.table)?;
+                let batch = import::parse(req, self.token, kind)?;
                 detail = Detail::Preview(batch.preview.clone());
                 self.preview = Some(batch);
                 mutate = false;
@@ -400,26 +402,9 @@ impl Engine {
                     .as_ref()
                     .filter(|b| b.preview.token == token)
                     .ok_or_else(changed)?;
-                if matches!(batch.target, Target::Phrases) {
-                    let table = batch.accept(&state.table, policy, &mut state.next)?;
-                    state.phrases(table)?;
-                } else {
-                    let words: Vec<_> = batch
-                        .words
-                        .iter()
-                        .filter(|(_, a)| !*a || allow_ambiguous)
-                        .map(|(w, _)| w.clone())
-                        .collect();
-                    if words.len() < batch.words.len() {
-                        warnings.push(format!(
-                            "已跳过 {} 个多音词",
-                            batch.words.len() - words.len()
-                        ))
-                    }
-                    let mut desired = state.staged.as_ref().clone();
-                    desired.install(&self.root, &batch.target, &words)?;
-                    state.packs(&self.root, desired)?;
-                }
+
+                batch.accept(&db, policy, allow_ambiguous, &mut warnings)?;
+                rebuild = Some(batch.kind);
             }
             Command::ExportPhrases {
                 path,
@@ -434,11 +419,30 @@ impl Engine {
                 {
                     return Err(unsupported("无法读取短语文件"));
                 }
+                let selected;
+                let table = if let Some(ids) = &selection {
+                    // Explicit selection can include disabled groups or rows
+                    // deduplicated out of the native view.
+                    let keep: HashSet<_> = ids.iter().copied().collect();
+                    let mut table = udp::Table::default();
+                    table.inherit_header(&state.base_udp_table);
+                    let now = codec::now()?;
+                    for row in state.view.phrases.iter().filter(|r| keep.contains(&r.id)) {
+                        table
+                            .rows
+                            .push(udp::create(row.id, row.phrase.clone(), None, now)?);
+                    }
+                    table.sort();
+                    selected = table;
+                    &selected
+                } else {
+                    state.table.as_ref()
+                };
                 detail = Detail::Exported(import::export(
                     &self.root,
                     &path,
                     format,
-                    &state.table,
+                    table,
                     selection,
                     &mut warnings,
                 )?);
@@ -462,55 +466,16 @@ impl Engine {
                 )?);
                 mutate = false;
             }
+
             Command::ExportBundle { path } => {
-                detail = Detail::Exported(bundle::export(
-                    &self.root,
-                    &path,
-                    &state.table,
-                    &state.staged,
-                    &state.view.settings,
-                )?);
+                detail = Detail::Exported(bundle::export(&self.root, &path, &db)?);
                 mutate = false;
             }
             Command::ImportBundle { path } => {
-                let imported = bundle::import(
-                    &self.root,
-                    &path,
-                    &state.table,
-                    &mut state.next,
-                    &state.staged,
-                    &mut warnings,
-                )?;
-                if imported.added_phrases > 0 {
-                    state.phrases(imported.table)?;
-                }
-                if imported.added_packs > 0 {
-                    state.packs(&self.root, imported.manifest)?;
-                }
-                store::save(&self.root.join("settings.json"), &imported.settings)?;
-                state.view.settings = imported.settings;
-                detail = Detail::BundleImported {
-                    phrases: imported.added_phrases,
-                    packs: imported.added_packs,
-                };
-            }
-            Command::EnablePack { id, enabled } => {
-                let mut m = state.staged.as_ref().clone();
-                m.packs.get_mut(&id).ok_or_else(changed)?.enabled = enabled;
-                state.packs(&self.root, m)?;
-            }
-            Command::UninstallPack(id) => {
-                let mut m = state.staged.as_ref().clone();
-                m.packs.remove(&id).ok_or_else(changed)?;
-                m.hashes.remove(&id);
-                state.packs(&self.root, m)?;
-            }
-            Command::BrowsePack(pack) => {
-                detail = Detail::Words {
-                    pack,
-                    rows: state.staged.words(&self.root, pack)?.into(),
-                };
-                mutate = false;
+                detail = bundle::import(&path, &db, &mut warnings)?;
+                state.view.settings = db.settings()?;
+                state.rebuild(&db, PartitionKind::Phrase, &mut warnings)?;
+                rebuild = Some(PartitionKind::Dict);
             }
             Command::RemoveCandidates(ids) => state.remove(ids)?,
             Command::Pin(c) | Command::Block(c) => {
@@ -527,15 +492,24 @@ impl Engine {
                 state.view.history_bytes = Some(b.len() as u64);
                 state.set(Slot::History, Some(b));
             }
+
             Command::SaveSettings(s) => {
-                let path = self.root.join("settings.json");
-                if store::load::<Settings>(&path)? != state.view.settings {
-                    return Err(changed());
-                }
-                store::save(&path, &s)?;
+                db.save_settings(&s)?;
                 state.view.settings = s;
             }
-            Command::Apply => detail = state.apply(&self.root, self.ime.as_mut(), &mut warnings)?,
+        }
+        if let Some(kind) = rebuild {
+            state.rebuild(&db, kind, &mut warnings)?;
+        }
+        db.commit()?;
+        if quick {
+            // The local edit is durable even if the IME rejects the write.
+            // Retain the current revision on failure so Apply can retry.
+            self.state = Some(state.clone());
+            self.preview = None;
+        }
+        if apply {
+            detail = state.apply(&self.root, conn, self.ime.as_mut(), &mut warnings)?;
         }
         if mutate {
             state.view.revision = last.checked_add(1).ok_or_else(changed)?;

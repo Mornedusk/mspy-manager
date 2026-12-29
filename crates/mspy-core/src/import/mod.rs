@@ -17,6 +17,8 @@ const LINE_LIMIT: usize = 1024 * 1024;
 
 pub(crate) struct Batch {
     pub target: Target,
+    pub kind: PartitionKind,
+    pub source: SourceKind,
     pub preview: Preview,
     pub phrases: udp::Table,
     pub words: Vec<(Word, bool)>,
@@ -27,7 +29,7 @@ pub(crate) struct Batch {
 
 impl Batch {
     fn is_pack(&self) -> bool {
-        !matches!(self.target, Target::Phrases)
+        self.kind == PartitionKind::Dict
     }
     fn count(&mut self) -> Result<()> {
         self.entries += 1;
@@ -80,98 +82,115 @@ impl Batch {
             Err(e) => self.reject(e),
         }
     }
-    fn conflicts(&mut self, current: &udp::Table) {
-        // Keep the two native keys distinct. Hidden rows are never replacement targets.
+    fn conflicts(&mut self) {
+        // Conflicts against other groups are valid and remain visible in the
+        // library. Import policy resolves collisions within this batch only.
         let mut exact = HashSet::new();
         let mut positions = HashSet::new();
-        let mut hidden = HashSet::new();
-        for r in &current.rows {
-            exact.insert((
-                r.value.code.clone(),
-                r.first.clone(),
-                r.value.text.clone(),
-                r.hidden,
-            ));
-            positions.insert((r.value.code.clone(), r.value.rank));
-            if r.hidden {
-                hidden.insert((r.value.code.clone(), r.value.rank));
-            }
-        }
-        let mut rows = Vec::new();
         for r in std::mem::take(&mut self.phrases.rows) {
+            if r.preserved() {
+                self.reject(invalid("已跳过隐藏、双拼或不支持的原生记录"));
+                continue;
+            }
             let p = &r.value;
-            if !exact.insert((p.code.clone(), r.first.clone(), p.text.clone(), r.hidden)) {
+            if !exact.insert((p.code.clone(), p.text.clone())) {
                 self.preview.duplicates += 1;
                 continue;
             }
-            let pos = (p.code.clone(), p.rank);
-            if hidden.contains(&pos) && !r.hidden {
-                self.reject(invalid("候选位置已有隐藏记录，已跳过"));
-                continue;
-            }
-            if r.hidden {
-                self.warn("包含隐藏记录，仅保留在原生文件中");
-            } else {
-                self.sample(&format!("{},{}={}", p.code, p.rank, p.text));
-            }
-            if !r.hidden && !positions.insert(pos) {
+            if !positions.insert((p.code.clone(), p.rank)) {
                 self.preview.conflicts += 1;
             }
+            self.sample(&format!("{},{}={}", p.code, p.rank, p.text));
             if p.text.encode_utf16().count() > 64 {
-                self.warn("短语超过 Windows 设置的 64 单元限制")
+                self.warn("短语超过 Windows 设置的 64 单元限制");
             }
-            rows.push(r);
+            self.phrases.rows.push(r);
         }
-        self.preview.accepted = rows.len();
-        self.phrases.rows = rows;
+        self.preview.accepted = self.phrases.rows.len();
     }
     pub fn accept(
         &self,
-        current: &udp::Table,
+        db: &db::Db<'_>,
         policy: ConflictPolicy,
-        next: &mut u64,
-    ) -> Result<udp::Table> {
+        allow_ambiguous: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
         if policy == ConflictPolicy::Reject && self.preview.conflicts != 0 {
             return Err(Error::new(
                 ErrorKind::Conflict,
                 "存在编码位置冲突，请选择处理方式",
             ));
         }
-        let mut out = current.clone();
-        out.inherit_header(&self.phrases);
-        let mut positions = HashMap::new();
-        for (i, r) in out.rows.iter().enumerate() {
-            positions
-                .entry((r.value.code.clone(), r.value.rank))
-                .or_insert(i);
-        }
-        for mut r in self.phrases.rows.iter().cloned() {
-            let key = (r.value.code.clone(), r.value.rank);
-            if !r.hidden
-                && let Some(dst) = positions.get(&key).and_then(|i| out.rows.get_mut(*i))
-            {
-                if policy == ConflictPolicy::Replace && !dst.hidden {
-                    r.id = dst.id;
-                    *dst = r;
-                }
+        let (id, replace) = match &self.target {
+            Target::NewPack(name) | Target::NewPhraseGroup(name) => {
+                (db.create_partition(self.kind, name, self.source)?, false)
+            }
+            Target::UpdatePack(id) => (*id, true),
+            Target::Phrases => return Err(invalid("导入目标错误")),
+        };
+        if self.is_pack() {
+            let words: Vec<_> = self
+                .words
+                .iter()
+                .filter(|(_, a)| !*a || allow_ambiguous)
+                .map(|(w, _)| w.clone())
+                .collect();
+            if words.is_empty() {
+                return Err(invalid("没有可导入的词条"));
+            }
+            if words.len() != self.words.len() {
+                warnings.push(format!(
+                    "已跳过 {} 个多音词",
+                    self.words.len() - words.len()
+                ));
+            }
+            if replace {
+                db.replace_partition_words(id, &words)
             } else {
-                *next += 1;
-                r.id = RowId(*next);
-                if !r.hidden {
-                    positions.insert(key, out.rows.len());
+                db.insert_words(id, &words)
+            }
+        } else {
+            let mut phrases = Vec::new();
+            let mut positions = HashMap::new();
+            for r in &self.phrases.rows {
+                let p = &r.value;
+                let key = (&p.code, p.rank);
+                if let Some(&i) = positions.get(&key) {
+                    if policy == ConflictPolicy::Replace {
+                        phrases[i] = p.clone();
+                    }
+                } else {
+                    positions.insert(key, phrases.len());
+                    phrases.push(p.clone());
                 }
-                out.rows.push(r);
+            }
+            if phrases.is_empty() {
+                return Err(invalid("没有可导入的短语"));
+            }
+            if replace {
+                db.replace_partition_phrases(id, &phrases)
+            } else {
+                db.insert_phrases(id, &phrases)
             }
         }
-        out.sort();
-        Ok(out)
     }
 }
 
-pub(crate) fn parse(req: ImportRequest, token: u64, current: &udp::Table) -> Result<Batch> {
+pub(crate) fn parse(req: ImportRequest, token: u64, kind: PartitionKind) -> Result<Batch> {
     let b = store::bounded(&req.path, FILE_LIMIT)?;
     let mut batch = Batch {
-        target: req.target,
+        target: match req.target {
+            Target::Phrases => Target::NewPhraseGroup(
+                req.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("导入短语")
+                    .to_owned(),
+            ),
+            other => other,
+        },
+        kind,
+        source: SourceKind::Text,
         preview: Preview {
             token,
             accepted: 0,
@@ -200,13 +219,19 @@ pub(crate) fn parse(req: ImportRequest, token: u64, current: &udp::Table) -> Res
         Format::Auto if matches!(ext.as_str(), "yaml" | "tsv") => Format::Rime,
         f => f,
     };
+    batch.source = match format {
+        Format::MsDat => SourceKind::MsDat,
+        Format::Scel | Format::SogouText => SourceKind::Sogou,
+        Format::Rime => SourceKind::Rime,
+        Format::Auto | Format::Text => SourceKind::Text,
+    };
     match format {
         Format::MsDat => dat::parse(&b, &mut batch)?,
         Format::Scel => scel::parse(&b, &mut batch)?,
         _ => txt::parse(&b, format, &mut batch)?,
     }
     if !batch.is_pack() {
-        batch.conflicts(current);
+        batch.conflicts();
     }
     if batch.preview.ambiguous > 0 {
         batch.warn("多音词仅在明确同意后使用首选读音")

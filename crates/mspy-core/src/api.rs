@@ -118,6 +118,35 @@ pub struct RowId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PackId(pub u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PartitionKind {
+    Phrase,
+    Dict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SourceKind {
+    Manual,
+    System,
+    Sogou,
+    Rime,
+    MsDat,
+    Text,
+}
+
+impl SourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "自建",
+            Self::System => "系统原有",
+            Self::Sogou => "搜狗",
+            Self::Rime => "Rime",
+            Self::MsDat => "微软 .dat",
+            Self::Text => "纯文本",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Phrase {
     pub code: String,
@@ -128,6 +157,10 @@ pub struct Phrase {
 #[derive(Clone, Debug)]
 pub struct PhraseRow {
     pub id: RowId,
+    pub group_id: PackId,
+    pub group_name: String,
+    pub group_source: SourceKind,
+    pub enabled: bool,
     pub phrase: Phrase,
     pub conflict: bool,
 }
@@ -137,6 +170,12 @@ pub struct Word {
     pub text: String,
     pub syllables: Vec<String>,
     pub weight: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordRow {
+    pub id: RowId,
+    pub word: Word,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,8 +190,12 @@ pub struct Candidate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pack {
     pub id: PackId,
+    pub kind: PartitionKind,
     pub name: String,
+    pub source: SourceKind,
+    pub builtin: bool,
     pub enabled: bool,
+    pub priority: i32,
     pub revision: u64,
     pub words: usize,
     pub contributed: usize,
@@ -197,6 +240,7 @@ pub struct ViewData {
     pub dirty: Vec<Slot>,
     pub packs_dirty: bool,
     pub capabilities: BTreeMap<Slot, Capability>,
+    pub phrase_groups: Arc<[Pack]>,
     pub phrases: Arc<[PhraseRow]>,
     pub packs: Arc<[Pack]>,
     pub candidates: Arc<[Candidate]>,
@@ -217,6 +261,7 @@ pub enum Format {
 #[derive(Clone, Debug)]
 pub enum Target {
     Phrases,
+    NewPhraseGroup(String),
     NewPack(String),
     UpdatePack(PackId),
 }
@@ -251,12 +296,36 @@ pub struct Preview {
 pub enum Command {
     Load,
     Discard,
+    CreatePartition {
+        kind: PartitionKind,
+        name: String,
+    },
+    RenamePartition {
+        id: PackId,
+        name: String,
+    },
+    MovePartition {
+        id: PackId,
+        up: bool,
+    },
     PutPhrase {
         id: Option<RowId>,
+        group: Option<PackId>,
         value: Phrase,
     },
     DeletePhrases(Vec<RowId>),
     QuickAdd(Phrase),
+    PutWord {
+        pack: PackId,
+        id: Option<RowId>,
+        text: String,
+        code: Option<String>,
+        weight: Option<u32>,
+    },
+    DeleteWords {
+        pack: PackId,
+        ids: Vec<RowId>,
+    },
     PreviewImport(ImportRequest),
     AcceptImport {
         token: u64,
@@ -297,7 +366,7 @@ pub enum Command {
 pub enum Detail {
     None,
     Preview(Preview),
-    Words { pack: PackId, rows: Arc<[Word]> },
+    Words { pack: PackId, rows: Arc<[WordRow]> },
     Exported(usize),
     BundleImported { phrases: usize, packs: usize },
     Applied { report: CommitReport },

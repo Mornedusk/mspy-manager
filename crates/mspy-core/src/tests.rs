@@ -199,7 +199,7 @@ fn hidden_double_key_rank_and_metadata_preserved() {
     b[72] = 36;
     b[24] = 122;
     let t = udp::decode(&b).unwrap();
-    assert!(t.view().is_empty());
+    assert!(t.rows[0].preserved());
     assert_eq!(t.rows[0].first.as_deref(), Some("a"));
     assert_eq!(t.rows[0].value.rank, 231);
     assert_eq!(&*t.encode(None).unwrap().unwrap(), b);
@@ -258,7 +258,10 @@ fn tombstone_and_tail_preserved() {
 fn history_bitmap_and_clear() {
     let mut h = history();
     let empty = ih::clear(&h).unwrap();
-    assert_eq!(empty.len(), 5120);
+    assert_eq!(
+        &*empty,
+        fixture(5120, &["0000  55 aa 88 80 02 00 60 00 55 aa 55 aa"])
+    );
     ih::validate(&empty).unwrap();
     assert!(empty[12..].iter().all(|b| *b == 0));
     h[1024] = 0;

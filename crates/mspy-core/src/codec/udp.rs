@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 
 pub(crate) const MAGIC: &[u8; 8] = b"mschxudp";
 #[derive(Clone, PartialEq, Eq)]
@@ -9,6 +8,12 @@ pub(crate) struct Row {
     pub hidden: bool,
     pub first: Option<String>,
     raw: Bytes,
+}
+impl Row {
+    // Unsupported native extensions stay opaque and are never editable.
+    pub fn preserved(&self) -> bool {
+        self.hidden || self.first.is_some() || validate(&self.value).is_err()
+    }
 }
 #[derive(Clone, Default)]
 pub(crate) struct Table {
@@ -85,6 +90,10 @@ fn compare(a: &Row, b: &Row) -> std::cmp::Ordering {
 }
 pub(crate) fn normalize(mut p: Phrase) -> Result<Phrase> {
     p.code = p.code.trim().to_ascii_lowercase();
+    validate(&p)?;
+    Ok(p)
+}
+fn validate(p: &Phrase) -> Result<()> {
     if p.code.is_empty()
         || p.code.len() > 64
         || p.code.starts_with(['u', 'v'])
@@ -95,13 +104,10 @@ pub(crate) fn normalize(mut p: Phrase) -> Result<Phrase> {
     if !(1..=9).contains(&p.rank) {
         return Err(invalid("候选位置须为 1–9"));
     }
-    if p.text.is_empty()
-        || p.text.contains('\0')
-        || p.text.encode_utf16().count() > (0xc00 - 20) / 2 - p.code.len()
-    {
-        return Err(invalid("短语为空、含空字符或超出记录长度"));
+    if p.text.is_empty() || p.text.contains('\0') || p.text.encode_utf16().count() > 500 {
+        return Err(invalid("短语为空、含空字符或超过 500 个 UTF-16 单元"));
     }
-    Ok(p)
+    Ok(())
 }
 pub(crate) fn create(id: RowId, p: Phrase, old: Option<&Row>, time: u32) -> Result<Row> {
     let p = normalize(p)?;
@@ -170,24 +176,5 @@ impl Table {
             out.extend_from_slice(&r.raw);
         }
         Ok(Some(out.into()))
-    }
-    pub fn view(&self) -> Arc<[PhraseRow]> {
-        let mut counts = HashMap::new();
-        for r in &self.rows {
-            *counts
-                .entry((&r.value.code, r.value.rank))
-                .or_insert(0usize) += 1;
-        }
-        self.rows
-            .iter()
-            .filter(|r| !r.hidden)
-            .map(|r| PhraseRow {
-                id: r.id,
-                phrase: r.value.clone(),
-                conflict: counts
-                    .get(&(&r.value.code, r.value.rank))
-                    .is_some_and(|n| *n > 1),
-            })
-            .collect()
     }
 }

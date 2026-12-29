@@ -1,164 +1,185 @@
 use crate::{
-    codec::{
-        self,
-        udl::{self, Key, Row, Table},
-    },
-    packs::{Manifest, Ownership},
+    codec::{self, udl, udp},
+    db::{Db, Owners, Ownership},
     *,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
 
-fn decode(bytes: Option<&[u8]>) -> Result<Table> {
-    bytes
-        .map(udl::decode)
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-// Never infer ownership from the IME source/weight fields. A duplicate live
-// key, changed tail, tombstone or missing row invalidates the deletion claim.
-fn reconcile(manifest: &mut Manifest, table: &Table) -> usize {
-    let mut live = HashMap::new();
-    for r in &table.rows {
-        live.entry(&r.key)
-            .and_modify(|v| *v = None)
-            .or_insert(Some(r));
-    }
-    let mut uncertain = 0;
-    for own in &mut manifest.ownership {
-        match live.get(&own.key) {
-            None => own.suppressed = true,
-            Some(None) => own.user = true,
-            Some(Some(r)) if !r.active => own.suppressed = true,
-            Some(Some(r)) if own.emitted.as_ref() != Some(&store::digest(&r.raw)) => {
-                own.user = true
-            }
-            _ => {}
-        }
-        if own.suppressed || own.user && own.emitted.is_some() {
-            uncertain += 1;
-        }
-    }
-    uncertain
-}
-fn count_contributions(manifest: &mut Manifest) {
-    for pack in manifest.packs.values_mut() {
-        pack.contributed = 0;
-    }
-    for own in &manifest.ownership {
-        if !own.user
-            && !own.suppressed
-            && own.owners.len() == 1
-            && let Some(pack) = own.owners.first().and_then(|id| manifest.packs.get_mut(id))
-        {
-            pack.contributed += 1;
-        }
-    }
-}
-pub(crate) fn refresh(manifest: &mut Manifest, bytes: Option<&[u8]>) -> Result<usize> {
-    let uncertain = reconcile(manifest, &decode(bytes)?);
-    count_contributions(manifest);
-    Ok(uncertain)
-}
-
-pub(crate) fn plan(
-    root: &Path,
-    base: &Manifest,
-    desired: &mut Manifest,
-    bytes: Option<&Bytes>,
-) -> Result<Option<Bytes>> {
-    let mut table = decode(bytes.map(AsRef::as_ref))?;
-    if let Some(s) = &table.reason {
-        return Err(unsupported(s));
-    }
-    desired.ownership.clone_from(&base.ownership);
-    reconcile(desired, &table);
-    let mut ownership: BTreeMap<_, _> = std::mem::take(&mut desired.ownership)
-        .into_iter()
-        .map(|mut o| {
-            o.owners.clear();
-            (o.key.clone(), o)
-        })
-        .collect();
+pub(crate) fn compile_udp(live: &udp::Table, phrases: &[PhraseRow]) -> Result<udp::Table> {
+    let mut table = udp::Table::default();
+    table.inherit_header(live);
     let mut existing = HashMap::new();
-    for row in &table.rows {
-        existing
-            .entry(row.key.clone())
-            .and_modify(|active| *active = false)
-            .or_insert(row.active);
+    let mut preserved = Vec::new();
+    for row in &live.rows {
+        if row.preserved() {
+            preserved.push(row);
+        } else {
+            existing
+                .entry((&row.value.code, &row.value.text))
+                .or_insert(row);
+        }
     }
-    let mut new = Vec::new();
-    for (&id, p) in &desired.packs {
-        if !p.enabled {
+    let mut seen = HashSet::new();
+    let now = codec::now()?;
+    for row in phrases.iter().filter(|r| r.enabled) {
+        let p = &row.phrase;
+        let key = (&p.code, &p.text);
+        if !seen.insert(key) {
             continue;
         }
-        for word in desired.words(root, id)? {
-            let key = Key::from_word(&word)?;
-            let active = existing.get(&key).copied();
-            let own = ownership.entry(key.clone()).or_insert_with(|| Ownership {
-                key: key.clone(),
-                user: active.is_some(),
-                emitted: None,
-                suppressed: active == Some(false),
-                owners: BTreeSet::new(),
-            });
-            if !own.owners.insert(id) || own.suppressed || own.user {
-                continue;
+        let old = existing.get(&key).copied();
+        let entry = match old {
+            Some(old) if old.value == *p => {
+                let mut copy = old.clone();
+                copy.id = row.id;
+                copy
             }
-            if active.is_none() && own.owners.len() == 1 {
-                new.push(key);
-                if new.len() > udl::MAX {
-                    return Err(invalid("词库超过 20,000 条上限"));
-                }
-            }
-        }
+            _ => udp::create(row.id, p.clone(), old, now)?,
+        };
+        table.rows.push(entry);
     }
-    // A disabled or uninstalled pack is absent from the desired union.
-    // Verify its previous immutable payload too before trusting a removal.
-    let mut removals = BTreeSet::new();
-    let mut verify = BTreeMap::<PackId, BTreeSet<&Key>>::new();
-    for old in &base.ownership {
-        if ownership
-            .get(&old.key)
-            .is_some_and(|o| o.owners.is_empty() && !o.user && !o.suppressed)
+    // Native files require code order. Stable sort keeps partition priority
+    // (then rank and row id) for every candidate with the same code.
+    table.sort();
+    if !preserved.is_empty() {
+        // Avoid moving interleaved opaque rows just because the file was read.
+        if table.rows.iter().map(|r| &r.value).eq(live
+            .rows
+            .iter()
+            .filter(|r| !r.preserved())
+            .map(|r| &r.value))
         {
-            for id in &old.owners {
-                verify.entry(*id).or_default().insert(&old.key);
-            }
-            if !old.owners.is_empty() {
-                removals.insert(&old.key);
-            }
+            return Ok(live.clone());
+        }
+        table.rows.extend(preserved.into_iter().cloned());
+        table.sort();
+    }
+    Ok(table)
+}
+
+// Only an unchanged, uniquely identifiable record that we emitted can be
+// reclaimed. A missing managed key is a deletion, never an invitation to
+// recreate it. Persist this evidence even when no native write is needed.
+fn reconcile(owners: &mut Owners, rows: &[udl::Row]) -> usize {
+    let mut seen = HashSet::new();
+    let mut protected = 0;
+    for row in rows {
+        let own = owners.entry(row.key.clone()).or_default();
+        if !row.active {
+            own.suppressed = true;
+        }
+        if !seen.insert(&row.key)
+            || own
+                .emitted
+                .as_ref()
+                .is_none_or(|sha| *sha != store::digest(&row.raw))
+        {
+            own.user = true;
         }
     }
-    for (id, mut expected) in verify {
-        for word in base.words(root, id)? {
-            expected.remove(&Key::from_word(&word)?);
+    for (key, own) in owners.iter_mut() {
+        if !seen.contains(key) {
+            own.suppressed = true;
         }
-        codec::check(expected.is_empty())?;
+        if own.suppressed || own.user && own.emitted.is_some() {
+            protected += 1;
+        }
     }
-    let original = table.rows.len();
-    table.rows.retain(|r| !removals.contains(&r.key));
-    let changed = original != table.rows.len() || !new.is_empty();
-    if table.rows.len() + new.len() > udl::MAX {
-        return Err(invalid("超出 20,000 条容量（含已删除项），未移除用户词条"));
+    protected
+}
+
+pub(crate) struct Plan {
+    pub bytes: Option<Bytes>,
+    pub ownership: Owners,
+    pub capacity_warning: Option<String>,
+}
+
+pub(crate) fn compile_udl(
+    db: &Db<'_>,
+    packs: &mut [Pack],
+    live: Option<&Bytes>,
+    warnings: &mut Vec<String>,
+) -> Result<Plan> {
+    let mut table = live
+        .map(|b| udl::decode(b))
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(reason) = &table.reason {
+        return Err(unsupported(reason));
     }
-    let time = codec::now()?;
-    for key in new {
-        let row = Row::new(key, time)?;
-        ownership.get_mut(&row.key).ok_or_else(codec::bad)?.emitted = Some(store::digest(&row.raw));
+    let mut ownership = db.load_ownership()?;
+    let original = ownership.clone();
+    let protected = reconcile(&mut ownership, &table.rows);
+    if ownership != original {
+        db.save_ownership(&ownership)?;
+    }
+    if protected > 0 {
+        warnings.push(format!("已保护 {protected} 个有学习或删除记录的词条"));
+    }
+    let mut managed = HashMap::new();
+    table.rows.retain(|r| {
+        let o = &ownership[&r.key];
+        if o.user || o.suppressed {
+            return true;
+        }
+        managed.insert(r.key.clone(), r.clone());
+        false
+    });
+    ownership.retain(|_, o| o.user || o.suppressed);
+    let headroom = udl::MAX - table.rows.len();
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for pack in packs.iter_mut().filter(|p| p.enabled) {
+        if selected.len() == headroom {
+            break;
+        }
+        db.visit_keys(pack.id, |key, exclusive| {
+            if !ownership.contains_key(&key) && seen.insert(key.clone()) {
+                pack.contributed += usize::from(exclusive);
+                selected.push(key);
+            }
+            selected.len() < headroom
+        })?;
+    }
+    let n = selected.len();
+    let total = if n == headroom {
+        db.count_managed()?
+    } else {
+        n
+    };
+    let capacity_warning = (total > n).then(|| format!(
+        "本地词库超出微软拼音 20,000 上限，已按分区优先级精选前 {n} 词写入（其余 {} 词安全保留在本地数据库）",
+        total - n
+    ));
+    let now = codec::now()?;
+    let mut changed = false;
+    for key in selected {
+        let row = match managed.remove(&key) {
+            Some(row) => row,
+            None => {
+                changed = true;
+                udl::Row::new(key, now)?
+            }
+        };
+        ownership.insert(
+            row.key.clone(),
+            Ownership {
+                emitted: Some(store::digest(&row.raw)),
+                ..Ownership::default()
+            },
+        );
         table.rows.push(row);
     }
-    desired.ownership = ownership
-        .into_values()
-        .filter(|o| !o.owners.is_empty() || o.suppressed)
-        .collect();
-    count_contributions(desired);
-    if !changed {
-        return Ok(bytes.cloned());
-    }
-    table.rows.sort_by_key(|r| r.bucket);
-    table.encode(Some(time)).map(Some)
+    // Keep the exact original timestamp, ordering, and padding on a no-op.
+    let bytes = if !changed && managed.is_empty() {
+        live.cloned()
+    } else {
+        table.rows.sort_by_key(|r| r.bucket);
+        Some(table.encode(Some(now))?)
+    };
+    Ok(Plan {
+        bytes,
+        ownership,
+        capacity_warning,
+    })
 }

@@ -41,6 +41,7 @@ pub(super) fn parse(b: &[u8], format: Format, batch: &mut Batch) -> Result<()> {
                 s.trim() == "---" || rime_row(s) || s.contains('\t') && !s.contains('=')
             })
     {
+        batch.source = SourceKind::Rime;
         return rime::parse(lines, batch);
     }
     for line in lines {
@@ -55,6 +56,9 @@ pub(super) fn parse(b: &[u8], format: Format, batch: &mut Batch) -> Result<()> {
                 batch.word(line.trim(), None, None)
             }
         } else if let Some((key, text)) = line.split_once('=') {
+            if format == Format::Auto && key.contains(',') {
+                batch.source = SourceKind::Sogou;
+            }
             let (code, rank) = key.split_once(',').map_or((key, 1), |(code, rank)| {
                 (code, rank.trim().parse().unwrap_or(0))
             });
