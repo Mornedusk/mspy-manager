@@ -1,0 +1,13 @@
+[package]
+name = "mspy-win"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+mspy-core.workspace = true
+raw-window-handle.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

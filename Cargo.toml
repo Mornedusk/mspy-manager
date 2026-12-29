@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mspy-core",
+    "crates/mspy-win",
+    "crates/mspy-ui",
+    "crates/mspy-app",
+]
+default-members = ["crates/mspy-app"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+mspy-core = { path = "crates/mspy-core" }
+mspy-win = { path = "crates/mspy-win" }
+mspy-ui = { path = "crates/mspy-ui" }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false }
+raw-window-handle = "=0.6.2"
+unicode-segmentation = "=1.14.0"
+async-channel = "=2.5.0"
+pinyin = { version = "=0.11.0", default-features = false, features = ["plain", "heteronym"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.11.3"
+
+[workspace.dependencies.windows]
+version = "=0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "UI_ViewManagement",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+debug = 0
+incremental = false
