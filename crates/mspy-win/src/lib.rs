@@ -1,8 +1,3 @@
-use std::path::PathBuf;
-
-use mspy_core::{Error, ErrorKind, LiveIme, Result};
-use raw_window_handle::WindowHandle;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Launch {
     Main,
@@ -52,60 +47,36 @@ pub enum Dialog {
     ExportRime,
 }
 
-pub struct Desktop {
-    rx: async_channel::Receiver<DesktopEvent>,
-}
+#[cfg(windows)]
+mod appearance;
+#[cfg(windows)]
+mod apply;
+#[cfg(windows)]
+mod dialogs;
+#[cfg(windows)]
+mod discovery;
+#[cfg(windows)]
+mod events;
+#[cfg(windows)]
+mod instance;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod registry;
+#[cfg(windows)]
+mod reload;
+#[cfg(windows)]
+mod tray;
 
-impl Desktop {
-    pub fn acquire(_launch: Launch) -> Result<Option<Self>> {
-        let (_tx, rx) = async_channel::bounded(16);
-        Ok(Some(Self { rx }))
-    }
+#[cfg(windows)]
+pub use {
+    appearance::{appearance, decorate},
+    dialogs::{choose_file, choose_file_async, show_error},
+    discovery::{data_root, discover},
+    instance::Desktop,
+};
 
-    pub fn events(&self) -> async_channel::Receiver<DesktopEvent> {
-        self.rx.clone()
-    }
-
-    pub fn configure(&self, _tray: bool, _quick_add_hotkey: bool) -> Result<()> {
-        Err(Error::new(
-            ErrorKind::Unsupported,
-            "mspy-win desktop configure not yet implemented",
-        ))
-    }
-}
-
-pub fn data_root() -> Result<PathBuf> {
-    Err(Error::new(
-        ErrorKind::Unsupported,
-        "mspy-win data_root not yet implemented",
-    ))
-}
-
-pub fn discover() -> Result<Box<dyn LiveIme>> {
-    Err(Error::new(
-        ErrorKind::Unsupported,
-        "mspy-win discover not yet implemented",
-    ))
-}
-
-pub fn appearance() -> Result<Appearance> {
-    Ok(Appearance {
-        dark: false,
-        high_contrast: false,
-        transparency: true,
-        accent_rgb: None,
-        system_colors: None,
-    })
-}
-
-pub fn decorate(_owner: WindowHandle<'_>, _dark: bool, _material: Backdrop) -> Result<Backdrop> {
-    Ok(Backdrop::Solid)
-}
-
-pub fn choose_file(_owner: WindowHandle<'_>, _dialog: Dialog) -> Result<Option<PathBuf>> {
-    Ok(None)
-}
-
-pub fn show_error(message: &str) {
-    eprintln!("MSPY Manager Error: {message}");
-}
+#[cfg(not(windows))]
+mod unsupported;
+#[cfg(not(windows))]
+pub use unsupported::*;
