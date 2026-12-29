@@ -13,14 +13,14 @@ fn parse_launch() -> mspy_core::Result<Launch> {
             other => {
                 return Err(mspy_core::Error::new(
                     mspy_core::ErrorKind::Invalid,
-                    format!("Unknown argument: {other}"),
+                    format!("不支持的启动参数：{other}"),
                 ));
             }
         };
         if launch.replace(next).is_some() {
             return Err(mspy_core::Error::new(
                 mspy_core::ErrorKind::Invalid,
-                "Conflicting launch flags",
+                "启动参数冲突：--quick-add 与 --tray 不能同时指定",
             ));
         }
     }
