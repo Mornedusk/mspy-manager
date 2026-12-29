@@ -1,0 +1,277 @@
+use crate::{
+    codec::{self, bad, check, udl, udp},
+    *,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+mod dat;
+mod rime;
+mod scel;
+mod txt;
+
+const FILE_LIMIT: u64 = 128 * 1024 * 1024;
+const LINE_LIMIT: usize = 1024 * 1024;
+
+pub(crate) struct Batch {
+    pub target: Target,
+    pub preview: Preview,
+    pub phrases: udp::Table,
+    pub words: Vec<(Word, bool)>,
+    seen: HashSet<udl::Key>,
+    entries: usize,
+    time: u32,
+}
+
+impl Batch {
+    fn is_pack(&self) -> bool {
+        !matches!(self.target, Target::Phrases)
+    }
+    fn count(&mut self) -> Result<()> {
+        self.entries += 1;
+        if self.entries > codec::LIMIT {
+            return Err(invalid("超过 100 万条导入上限"));
+        }
+        Ok(())
+    }
+    fn warn(&mut self, s: &str) {
+        if self.preview.warnings.len() < 50 && !self.preview.warnings.iter().any(|w| w == s) {
+            self.preview.warnings.push(s.to_owned());
+        }
+    }
+    fn reject(&mut self, e: Error) {
+        self.preview.rejected += 1;
+        self.warn(&e.message)
+    }
+    fn sample(&mut self, text: &str) {
+        if self.preview.sample.len() < 32 {
+            self.preview.sample.push(text.chars().take(256).collect())
+        }
+    }
+    fn word(&mut self, text: &str, code: Option<&str>, weight: Option<u32>) {
+        match annotate::annotate(text, code, weight)
+            .and_then(|(w, a)| Ok((udl::Key::from_word(&w)?, w, a)))
+        {
+            Ok((key, w, a)) => {
+                if !self.seen.insert(key) {
+                    self.preview.duplicates += 1;
+                    return;
+                }
+                if a {
+                    self.preview.ambiguous += 1;
+                }
+                self.sample(&format!("{}\t{}", w.text, w.syllables.join(" ")));
+                self.words.push((w, a));
+                self.preview.accepted += 1;
+            }
+            Err(e) => self.reject(e),
+        }
+    }
+    fn phrase(&mut self, code: &str, text: &str, rank: u16) {
+        let p = Phrase {
+            code: code.to_owned(),
+            text: text.to_owned(),
+            rank,
+        };
+        match udp::create(RowId(0), p, None, self.time) {
+            Ok(row) => self.phrases.rows.push(row),
+            Err(e) => self.reject(e),
+        }
+    }
+    fn conflicts(&mut self, current: &udp::Table) {
+        // Keep the two native keys distinct. Hidden rows are never replacement targets.
+        let mut exact = HashSet::new();
+        let mut positions = HashSet::new();
+        let mut hidden = HashSet::new();
+        for r in &current.rows {
+            exact.insert((
+                r.value.code.clone(),
+                r.first.clone(),
+                r.value.text.clone(),
+                r.hidden,
+            ));
+            positions.insert((r.value.code.clone(), r.value.rank));
+            if r.hidden {
+                hidden.insert((r.value.code.clone(), r.value.rank));
+            }
+        }
+        let mut rows = Vec::new();
+        for r in std::mem::take(&mut self.phrases.rows) {
+            let p = &r.value;
+            if !exact.insert((p.code.clone(), r.first.clone(), p.text.clone(), r.hidden)) {
+                self.preview.duplicates += 1;
+                continue;
+            }
+            let pos = (p.code.clone(), p.rank);
+            if hidden.contains(&pos) && !r.hidden {
+                self.reject(invalid("候选位置已有隐藏记录，已跳过"));
+                continue;
+            }
+            if r.hidden {
+                self.warn("包含隐藏记录，仅保留在原生文件中");
+            } else {
+                self.sample(&format!("{},{}={}", p.code, p.rank, p.text));
+            }
+            if !r.hidden && !positions.insert(pos) {
+                self.preview.conflicts += 1;
+            }
+            if p.text.encode_utf16().count() > 64 {
+                self.warn("短语超过 Windows 设置的 64 单元限制")
+            }
+            rows.push(r);
+        }
+        self.preview.accepted = rows.len();
+        self.phrases.rows = rows;
+    }
+    pub fn accept(
+        &self,
+        current: &udp::Table,
+        policy: ConflictPolicy,
+        next: &mut u64,
+    ) -> Result<udp::Table> {
+        if policy == ConflictPolicy::Reject && self.preview.conflicts != 0 {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                "存在编码位置冲突，请选择处理方式",
+            ));
+        }
+        let mut out = current.clone();
+        out.inherit_header(&self.phrases);
+        let mut positions = HashMap::new();
+        for (i, r) in out.rows.iter().enumerate() {
+            positions
+                .entry((r.value.code.clone(), r.value.rank))
+                .or_insert(i);
+        }
+        for mut r in self.phrases.rows.iter().cloned() {
+            let key = (r.value.code.clone(), r.value.rank);
+            if !r.hidden
+                && let Some(dst) = positions.get(&key).and_then(|i| out.rows.get_mut(*i))
+            {
+                if policy == ConflictPolicy::Replace && !dst.hidden {
+                    r.id = dst.id;
+                    *dst = r;
+                }
+            } else {
+                *next += 1;
+                r.id = RowId(*next);
+                if !r.hidden {
+                    positions.insert(key, out.rows.len());
+                }
+                out.rows.push(r);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+}
+
+pub(crate) fn parse(req: ImportRequest, token: u64, current: &udp::Table) -> Result<Batch> {
+    let b = store::bounded(&req.path, FILE_LIMIT)?;
+    let mut batch = Batch {
+        target: req.target,
+        preview: Preview {
+            token,
+            accepted: 0,
+            duplicates: 0,
+            conflicts: 0,
+            rejected: 0,
+            ambiguous: 0,
+            sample: vec![],
+            warnings: vec![],
+        },
+        words: vec![],
+        seen: HashSet::new(),
+        entries: 0,
+        time: codec::now()?,
+        phrases: udp::Table::default(),
+    };
+    let ext = req
+        .path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let format = match req.format {
+        Format::Auto if dat::detect(&b) => Format::MsDat,
+        Format::Auto if b.starts_with(&scel::MAGIC) || ext == "scel" => Format::Scel,
+        Format::Auto if matches!(ext.as_str(), "yaml" | "tsv") => Format::Rime,
+        f => f,
+    };
+    match format {
+        Format::MsDat => dat::parse(&b, &mut batch)?,
+        Format::Scel => scel::parse(&b, &mut batch)?,
+        _ => txt::parse(&b, format, &mut batch)?,
+    }
+    if !batch.is_pack() {
+        batch.conflicts(current);
+    }
+    if batch.preview.ambiguous > 0 {
+        batch.warn("多音词仅在明确同意后使用首选读音")
+    }
+    batch.seen = HashSet::new();
+    Ok(batch)
+}
+
+pub(crate) fn export(
+    root: &Path,
+    path: &Path,
+    fmt: Format,
+    table: &udp::Table,
+    selection: Option<Vec<RowId>>,
+    warnings: &mut Vec<String>,
+) -> Result<usize> {
+    store::external(root, path)?;
+    let mut selected = table.clone();
+    if let Some(ids) = selection {
+        let mut keep: HashSet<_> = ids.into_iter().collect();
+        selected.rows.retain(|r| !r.hidden && keep.remove(&r.id));
+        if !keep.is_empty() {
+            return Err(changed());
+        }
+    }
+    let bytes = match fmt {
+        Format::MsDat => {
+            let bytes = selected
+                .encode(Some(store::millis()? / 1000))?
+                .ok_or_else(|| invalid("原生文件必须至少有一条短语"))?;
+            udp::decode(&bytes)?;
+            bytes
+        }
+        Format::Text | Format::Rime | Format::SogouText => {
+            if selected.rows.iter().any(|r| r.hidden) {
+                warnings.push("文本导出已略过隐藏记录".into())
+            }
+            selected.rows.retain(|r| !r.hidden);
+            if fmt == Format::Text {
+                warnings.push("纯文本不保留候选位置".into())
+            }
+            if fmt == Format::Rime {
+                warnings.push("Rime 客户端可能按权重重新排序".into())
+            }
+            let mut text = String::new();
+            for r in &selected.rows {
+                let p = &r.value;
+                if r.first.is_some()
+                    || p.text.contains(['\r', '\n'])
+                    || udp::normalize(p.clone())? != *p
+                    || (fmt == Format::Rime
+                        && (p.text.contains('\t') || p.text.trim_start().starts_with('#')))
+                {
+                    return Err(invalid("所选格式无法无损表示该短语"));
+                }
+                text.push_str(&match fmt {
+                    Format::Text => format!("{}={}\n", p.code, p.text),
+                    Format::SogouText => format!("{},{}={}\n", p.code, p.rank, p.text),
+                    _ => format!("{}\t{}\t{}\n", p.text, p.code, p.rank),
+                });
+            }
+            text.into_bytes().into()
+        }
+        _ => return Err(unsupported("请选择明确的短语导出格式")),
+    };
+    store::atomic(path, &bytes)?;
+    Ok(selected.rows.len())
+}
