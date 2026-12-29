@@ -9,8 +9,8 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use mspy_core::{
-    Command, ConflictPolicy, Format, ImportRequest, PackId, Phrase, RowId, Settings, Slot, Target,
-    Theme, ViewData,
+    Command, ConflictPolicy, Format, ImportRequest, Pack, PackId, PartitionKind, Phrase, RowId,
+    Settings, Slot, Target, Theme, ViewData, WordRow,
 };
 use mspy_win::{Backdrop, Dialog, Launch};
 use std::{path::PathBuf, sync::Arc};
@@ -21,6 +21,8 @@ mod candidates;
 mod import;
 #[path = "views/packs.rs"]
 mod packs;
+#[path = "views/partitions.rs"]
+mod partitions;
 #[path = "views/phrases.rs"]
 mod phrases;
 #[path = "views/quick_add.rs"]
@@ -61,13 +63,18 @@ enum ExportKind {
 }
 enum Panel {
     Export(ExportKind),
-    Name(PathBuf),
+    Groups,
+    Rename(PackId),
+    NewPartition(PartitionKind),
+    Name(PartitionKind, PathBuf),
     Review,
     Confirm(Confirm),
 }
 struct Draft {
     id: Option<RowId>,
     original: Phrase,
+    original_group: PackId,
+    group: PackId,
 }
 
 const QUERY: usize = 0;
@@ -75,12 +82,18 @@ const TEXT: usize = 1;
 const CODE: usize = 2;
 const NAME: usize = 3;
 const RANK: usize = 4;
-const FIELDS: [&str; 5] = [
+const WORD: usize = 5;
+const PINYIN: usize = 6;
+const WEIGHT: usize = 7;
+const FIELDS: [&str; 8] = [
     "搜索  ·  Ctrl+K",
     "短语内容",
     "输入码",
-    "词库名称",
+    "名称",
     "候选位",
+    "词条（2–12 汉字）",
+    "拼音（留空自动注音）",
+    "权重（可选）",
 ];
 
 pub struct Shell {
@@ -100,6 +113,9 @@ pub struct Shell {
     selected: Option<usize>,
     selected_id: Option<RowId>,
     conflicts: bool,
+    group_filter: Option<PackId>,
+    group_create_name: Option<String>,
+    editing_word: Option<RowId>,
     slot: Slot,
     draft: Option<Draft>,
     panel: Option<Panel>,
@@ -107,7 +123,7 @@ pub struct Shell {
     rank: u16,
     policy: ConflictPolicy,
     ambiguous: bool,
-    import_file: Option<PathBuf>,
+    import_file: Option<ImportRequest>,
     error: Option<String>,
     apply_after: bool,
 }
@@ -160,6 +176,13 @@ fn list_row(p: Palette, i: usize, selected: bool) -> Stateful<Div> {
         })
         .when(!selected, |r| r.hover(move |r| r.bg(p.hover)))
 }
+fn row_action(button: Stateful<Div>, group: &SharedString, selected: bool) -> Stateful<Div> {
+    button.px(px(8.)).when(!selected, |b| {
+        b.opacity(0.)
+            .group_hover(group.clone(), |b| b.opacity(1.))
+            .focus(|b| b.opacity(1.))
+    })
+}
 fn page_body() -> Div {
     col().size_full().min_h_0().gap(px(12.))
 }
@@ -196,6 +219,9 @@ impl Shell {
             selected: None,
             selected_id: None,
             conflicts: false,
+            group_filter: None,
+            group_create_name: None,
+            editing_word: None,
             slot: Slot::Pinned,
             draft: None,
             panel: None,
@@ -329,8 +355,15 @@ impl Shell {
     fn finished(&mut self, e: &Finished, w: &mut Window, cx: &mut Context<Self>) {
         if !e.success {
             self.apply_after = false;
-            if self.quick == matches!(e.command, Command::QuickAdd(_))
-                || matches!(e.command, Command::Load)
+            if !self.quick
+                && matches!(e.command, Command::BrowsePack(_))
+                && self.driver.read(cx).words.is_some()
+            {
+                self.back(w, cx);
+            }
+            if (self.quick || self.draft.is_some() || self.panel.is_some())
+                && (self.quick == matches!(e.command, Command::QuickAdd(_))
+                    || matches!(e.command, Command::Load))
             {
                 self.error = self.driver.read(cx).banner.as_ref().map(|b| b.0.clone());
             }
@@ -355,8 +388,33 @@ impl Shell {
                 }
             }
             Command::BrowsePack(_) => {
-                self.navigate(Page::Packs, w, cx);
-                self.focus(QUERY, w, cx)
+                self.page = Page::Packs;
+                self.filter(cx);
+                if !self.fields[WORD].read(cx).focus.is_focused(w) {
+                    self.focus(QUERY, w, cx)
+                }
+            }
+            Command::PutWord { pack, .. } | Command::DeleteWords { pack, .. }
+                if self
+                    .driver
+                    .read(cx)
+                    .words
+                    .as_ref()
+                    .is_some_and(|(open, _)| open == pack) =>
+            {
+                self.clear_word(w, cx);
+                self.focus(WORD, w, cx);
+                self.submit(Command::BrowsePack(*pack), cx);
+            }
+            Command::CreatePartition {
+                kind: PartitionKind::Phrase,
+                ..
+            } if matches!(self.panel, Some(Panel::Groups)) => {
+                self.set(NAME, "", w, cx);
+                self.focus(NAME, w, cx);
+            }
+            Command::CreatePartition { .. } | Command::RenamePartition { .. } => {
+                self.dismiss(w, cx)
             }
             Command::PreviewImport(_) => {
                 self.policy = ConflictPolicy::KeepExisting;
@@ -386,7 +444,8 @@ impl Shell {
         cx.notify()
     }
     fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        if page != Page::Packs {
+        if self.driver.read(cx).words.is_some() {
+            self.clear_word(w, cx);
             self.driver.update(cx, |d, _| d.words = None)
         }
         self.page = page;
@@ -412,9 +471,12 @@ impl Shell {
         }
         self.selected = None;
         let Some(v) = data else { return };
+        self.group_filter = self
+            .group_filter
+            .filter(|id| v.phrase_groups.iter().any(|g| g.id == *id));
         self.scroll = UniformListScrollHandle::new();
         let source = match self.page {
-            Page::Phrases => Source::Phrases(v.phrases.clone(), self.conflicts),
+            Page::Phrases => Source::Phrases(v.phrases.clone(), self.group_filter, self.conflicts),
             Page::Candidates => Source::Candidates(v.candidates.clone(), self.slot),
             Page::Packs if self.driver.read(cx).words.is_some() => {
                 Source::Words(self.driver.read(cx).words.as_ref().unwrap().1.clone())
@@ -470,6 +532,14 @@ impl Shell {
             self.restore = w.focused(cx)
         }
         self.error = None;
+        if matches!(self.panel, Some(Panel::Groups))
+            && matches!(
+                panel,
+                Panel::Rename(_) | Panel::Confirm(Confirm::Uninstall(_)) | Panel::Review
+            )
+        {
+            self.group_create_name = Some(self.value(NAME, cx).to_owned());
+        }
         self.panel = Some(panel);
         self.overlay.focus(w, cx);
         cx.notify()
@@ -483,6 +553,10 @@ impl Shell {
             self.driver.update(cx, |d, _| d.quit_requested = false);
         }
         if return_to_review {
+            self.overlay.focus(w, cx)
+        } else if let Some(name) = self.group_create_name.take() {
+            self.panel = Some(Panel::Groups);
+            self.set(NAME, &name, w, cx);
             self.overlay.focus(w, cx)
         } else if self.draft.is_some() {
             self.focus(TEXT, w, cx)
@@ -513,6 +587,9 @@ impl Shell {
             }
         } else if self.quick {
             w.remove_window()
+        } else if self.editing_word.is_some() {
+            self.clear_word(w, cx);
+            self.focus(WORD, w, cx);
         } else if !self.value(QUERY, cx).is_empty() {
             self.set(QUERY, "", w, cx)
         } else if self.driver.read(cx).words.is_some() {
@@ -539,7 +616,10 @@ impl Shell {
     fn confirm(&mut self, which: Confirm, w: &mut Window, cx: &mut Context<Self>) {
         match which {
             Confirm::Quit => cx.quit(),
-            Confirm::Close if self.driver.read(cx).dirty() == 0 => w.remove_window(),
+            Confirm::Close if self.driver.read(cx).dirty() == 0 => {
+                self.driver.update(cx, |d, _| d.words = None);
+                w.remove_window()
+            }
             Confirm::Close | Confirm::Discard => {
                 self.submit(Command::Discard, cx);
             }
@@ -567,40 +647,35 @@ impl Shell {
         let v = self.data(cx);
         let (title, message, action) = match which {
             Confirm::Discard => (
-                "放弃全部更改？",
-                "将重新读取输入法，所有暂存更改都会丢失。".into(),
-                "放弃更改",
+                "重新读取输入法？",
+                "将放弃候选词和历史记录的暂存更改。已保存的本地短语和词库会保留，并重新计算待生效内容。".into(),
+                "重新读取",
             ),
             Confirm::Close => (
-                "放弃更改并关闭？",
-                "尚有未保存的草稿或暂存更改。返回后可继续编辑并点击「立即生效」。".into(),
-                "放弃并关闭",
+                "关闭窗口？",
+                "本地短语和词库已保存，待生效内容可稍后应用。未保存的草稿和暂存的候选词、历史记录更改会丢失。".into(),
+                "关闭",
             ),
             Confirm::Quit => (
                 "退出微软拼音词库管理器？",
-                "未保存的草稿和暂存更改会丢失。".into(),
-                "放弃并退出",
+                "本地短语和词库会保留。未保存的草稿和暂存的候选词、历史记录更改会丢失。".into(),
+                "退出",
             ),
             Confirm::DropDraft | Confirm::NewDraft => (
                 "放弃当前草稿？",
-                "本次编辑的内容尚未暂存。".into(),
+                "本次编辑的内容尚未保存。".into(),
                 "放弃草稿",
             ),
             Confirm::Delete(_) => (
                 "删除这条短语？",
-                "删除将先暂存，点击「立即生效」后写入。".into(),
+                "将从本地分组中删除此短语。点击「立即生效」可同步到输入法。".into(),
                 "删除",
             ),
-            Confirm::Uninstall(id) => (
-                "卸载词库包？",
-                format!(
-                    "将卸载「{}」，保留其他词库和自学习词条。",
-                    v.as_ref()
-                        .and_then(|v| v.packs.iter().find(|p| p.id == id))
-                        .map_or("", |p| p.name.as_str())
-                ),
-                "卸载",
-            ),
+            Confirm::Uninstall(id) => {
+                let pack = v.as_ref().and_then(|v| v.phrase_groups.iter().chain(v.packs.iter()).find(|p| p.id == id));
+                let title = if pack.is_some_and(|p| p.kind == PartitionKind::Phrase) { "删除短语分组？" } else { "删除词库？" };
+                (title, format!("将从本地删除「{}」及其中全部条目，其他分组、词库和自学习词条不受影响。此操作无法撤销。", pack.map_or("", |p| p.name.as_str())), "删除")
+            }
             Confirm::Clear => ("清理输入历史？", CLEAR_NOTICE.into(), "暂存清理"),
         };
         let enabled = !self.busy(cx);
@@ -675,6 +750,12 @@ impl Shell {
             .iter()
             .position(|f| f.read(cx).focus.is_focused(w));
         let composing = focused.is_some_and(|i| self.fields[i].read(cx).composing());
+        if k.key == "enter" && !composing && focused == Some(NAME) && !self.busy(cx) {
+            self.submit_name(cx);
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let Some(action) = shortcut(
             &k.key,
             k.modifiers.control,
@@ -713,6 +794,16 @@ impl Shell {
                 }
             }
             _ if self.busy(cx) => return,
+            Shortcut::Enter | Shortcut::Save
+                if matches!(focused, Some(WORD | PINYIN | WEIGHT))
+                    && (action == Shortcut::Enter
+                        || self.editing_word.is_some()
+                        || [WORD, PINYIN, WEIGHT]
+                            .iter()
+                            .any(|&i| !self.value(i, cx).is_empty())) =>
+            {
+                self.save_word(cx)
+            }
             Shortcut::Save if self.quick => self.quick_submit(cx),
             Shortcut::Enter if self.quick && matches!(focused, Some(CODE | RANK)) => {
                 self.quick_submit(cx)
@@ -739,12 +830,20 @@ impl Shell {
                 };
                 self.select(i, w, cx)
             }
+            Shortcut::Enter if self.root.is_focused(w) && self.page == Page::Packs => {
+                if let Some(i) = self.selected
+                    && let Some((_, rows)) = &self.driver.read(cx).words
+                    && let Some(item) = rows.get(self.search.index(i)).cloned()
+                {
+                    self.edit_word(&item, w, cx)
+                }
+            }
             Shortcut::Enter if self.root.is_focused(w) && self.page == Page::Phrases => {
                 if let Some(i) = self.selected
                     && let Some(v) = self.data(cx)
                     && let Some(item) = v.phrases.get(self.search.index(i))
                 {
-                    self.edit_phrase(Some((item.id, item.phrase.clone())), w, cx)
+                    self.edit_phrase(Some(item), w, cx)
                 }
             }
             _ => return,
@@ -816,6 +915,9 @@ impl Shell {
                         e.tooltip(move |_, cx| cx.new(|_| Tip(label, p)).into())
                     })
                     .on_click(cx.listener(move |s, _, w, cx| {
+                        if s.busy(cx) {
+                            return;
+                        }
                         if page == Page::Packs {
                             s.back(w, cx)
                         } else {
@@ -858,7 +960,7 @@ impl Shell {
                 b.child(button(
                     p,
                     "discard",
-                    "放弃",
+                    "重新读取",
                     Ghost,
                     ready,
                     cx.listener(|s, _, w, cx| s.present(Panel::Confirm(Confirm::Discard), w, cx)),
@@ -972,7 +1074,10 @@ impl Render for Shell {
             });
         let overlay = match &self.panel {
             Some(Panel::Confirm(c)) => Some(self.confirmation(*c, cx)),
-            Some(Panel::Name(path)) => Some(self.name_panel(path, cx)),
+            Some(Panel::Groups) => self.data(cx).map(|v| self.groups(&v, cx)),
+            Some(Panel::Name(..) | Panel::NewPartition(_) | Panel::Rename(_)) => {
+                Some(self.name_panel(cx))
+            }
             Some(Panel::Review) => self.review(cx),
             Some(Panel::Export(kind)) => Some(self.export_panel(*kind, cx)),
             None => self.draft.as_ref().map(|d| self.editor(d, cx)),
@@ -1097,6 +1202,21 @@ fn windows_render_smoke() {
                                 assert!(s.error.as_ref().is_some_and(|e| e.contains("测试冲突")));
                             })
                             .unwrap();
+                        handle.update(cx, |s,w,cx| {
+                            s.set(TEXT, &"字".repeat(498), w, cx);
+                            s.focus(TEXT,w,cx);
+                        }).unwrap();
+                        draw(cx);
+                        key("enter",cx);
+                        key("enter",cx);
+                        draw(cx);
+                        assert!(requests.is_empty());
+                        key("ctrl-enter",cx);
+                        assert!(matches!(
+                            requests.try_recv(),
+                            Ok((2, Command::QuickAdd(phrase)))
+                                if phrase.text.ends_with("\n\n") && phrase.text.encode_utf16().count() == 500
+                        ));
                     } else {
                         handle
                             .update(cx, |s, _, _| assert_eq!(s.search.count, 100_000))
@@ -1126,7 +1246,7 @@ fn windows_render_smoke() {
                         draw(cx);
                         handle
                             .update(cx, |s, w, cx| {
-                                assert!(s.draft.is_some());
+                                assert_eq!(s.draft.as_ref().unwrap().group, PackId(2));
                                 s.fields[TEXT].update(cx, |f, cx| {
                                     f.focus.focus(w, cx);
                                     f.replace_and_mark_text_in_range(
@@ -1278,6 +1398,7 @@ fn windows_render_smoke() {
                                 );
                             })
                             .unwrap();
+                        smoke_partitions(handle, &driver, &requests, draw, key, cx);
                         for (page, _, _) in PAGES {
                             handle
                                 .update(cx, |s, w, cx| s.navigate(page, w, cx))
@@ -1293,4 +1414,251 @@ fn windows_render_smoke() {
             .detach()
         });
     assert!(passed.get());
+}
+
+#[cfg(all(windows, test))]
+fn smoke_partitions(
+    handle: WindowHandle<Shell>,
+    driver: &Entity<Driver>,
+    requests: &async_channel::Receiver<(u64, Command)>,
+    draw: impl Fn(&mut AsyncApp),
+    key: impl Fn(&'static str, &mut AsyncApp) -> bool,
+    cx: &mut AsyncApp,
+) {
+    let finish = |detail, cx: &mut AsyncApp| {
+        cx.update(|cx| {
+            driver.update(cx, |d, cx| {
+                d.finish(
+                    Ok(mspy_core::Reply {
+                        view: d.view.clone().unwrap(),
+                        detail,
+                        warnings: vec![],
+                    }),
+                    cx,
+                )
+            })
+        });
+    };
+
+    handle
+        .update(cx, |s, w, cx| {
+            s.navigate(Page::Phrases, w, cx);
+            s.start_name(Panel::Groups, "草稿", w, cx);
+        })
+        .unwrap();
+    draw(cx);
+    handle
+        .update(cx, |s, w, cx| {
+            s.start_name(Panel::Rename(PackId(3)), "搜狗导入", w, cx)
+        })
+        .unwrap();
+    draw(cx);
+    key("escape", cx);
+    handle
+        .update(cx, |s, w, cx| {
+            assert!(matches!(s.panel, Some(Panel::Groups)));
+            assert_eq!(s.value(NAME, cx), "草稿");
+            s.picked(
+                Dialog::ImportPhrases,
+                Some(PackId(3)),
+                Ok(Some("更新.txt".into())),
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+    assert!(matches!(
+        requests.try_recv(),
+        Ok((
+            2,
+            Command::PreviewImport(ImportRequest {
+                target: Target::UpdatePack(PackId(3)),
+                ..
+            })
+        ))
+    ));
+    finish(
+        mspy_core::Detail::Preview(mspy_core::Preview {
+            token: 2,
+            accepted: 1,
+            duplicates: 0,
+            conflicts: 0,
+            rejected: 0,
+            ambiguous: 0,
+            sample: vec![],
+            warnings: vec![],
+        }),
+        cx,
+    );
+    draw(cx);
+    key("escape", cx);
+    assert!(matches!(
+        requests.try_recv(),
+        Ok((2, Command::CancelImport(2)))
+    ));
+    finish(mspy_core::Detail::None, cx);
+    handle
+        .update(cx, |s, w, cx| {
+            assert!(matches!(s.panel, Some(Panel::Groups)));
+            s.dismiss(w, cx);
+            s.picked(
+                Dialog::ImportPhrases,
+                None,
+                Ok(Some("新短语.txt".into())),
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+    draw(cx);
+    handle
+        .update(cx, |s, _, cx| assert_eq!(s.value(NAME, cx), "新短语"))
+        .unwrap();
+    key("enter", cx);
+    assert!(
+        matches!(requests.try_recv(),Ok((2,Command::PreviewImport(ImportRequest { target:Target::NewPhraseGroup(name),format:Format::Auto,.. }))) if name=="新短语")
+    );
+    finish(
+        mspy_core::Detail::Preview(mspy_core::Preview {
+            token: 3,
+            accepted: 1,
+            duplicates: 0,
+            conflicts: 0,
+            rejected: 0,
+            ambiguous: 0,
+            sample: vec![],
+            warnings: vec![],
+        }),
+        cx,
+    );
+    draw(cx);
+    key("escape", cx);
+    assert!(matches!(
+        requests.try_recv(),
+        Ok((2, Command::CancelImport(3)))
+    ));
+    finish(mspy_core::Detail::None, cx);
+    handle
+        .update(cx, |s, w, cx| {
+            s.group_filter = Some(PackId(3));
+            s.edit_phrase(None, w, cx);
+            assert_eq!(s.draft.as_ref().unwrap().group, PackId(3));
+            s.set(CODE, "cs", w, cx);
+            s.set(TEXT, "第一行\n\n第三行", w, cx);
+            s.save_phrase(false, cx);
+        })
+        .unwrap();
+    assert!(
+        matches!(requests.try_recv(),Ok((2,Command::PutPhrase { group:Some(PackId(3)), value,.. })) if value.text=="第一行\n\n第三行")
+    );
+    finish(mspy_core::Detail::None, cx);
+    let pack = PackId(1);
+    let entry = WordRow {
+        id: RowId(99),
+        word: mspy_core::Word {
+            text: "拼音".into(),
+            syllables: vec!["pin".into(), "yin".into()],
+            weight: Some(8),
+        },
+    };
+    handle
+        .update(cx, |s, w, cx| {
+            s.navigate(Page::Packs, w, cx);
+            s.start_name(Panel::NewPartition(PartitionKind::Dict), "新词库", w, cx);
+        })
+        .unwrap();
+    draw(cx);
+    key("enter", cx);
+    assert!(
+        matches!(requests.try_recv(),Ok((2,Command::CreatePartition { kind: PartitionKind::Dict, name })) if name == "新词库")
+    );
+    finish(mspy_core::Detail::None, cx);
+    handle
+        .update(cx, |s, _, cx| {
+            assert!(s.submit(Command::BrowsePack(pack), cx))
+        })
+        .unwrap();
+    assert!(matches!(
+        requests.try_recv(),
+        Ok((2, Command::BrowsePack(PackId(1))))
+    ));
+    finish(
+        mspy_core::Detail::Words {
+            pack,
+            rows: [entry.clone()].into(),
+        },
+        cx,
+    );
+    draw(cx);
+    handle
+        .update(cx, |s, w, cx| {
+            assert_eq!(s.search.count, 1);
+            s.set(QUERY, "pin", w, cx);
+            s.edit_word(&entry, w, cx);
+            assert_eq!(s.value(PINYIN, cx), "pin yin");
+            assert_eq!(s.value(WEIGHT, cx), "8");
+        })
+        .unwrap();
+    draw(cx);
+    key("enter", cx);
+    assert!(matches!(
+        requests.try_recv(),
+        Ok((
+            2,
+            Command::PutWord {
+                pack: PackId(1),
+                id: Some(RowId(99)),
+                weight: Some(8),
+                ..
+            }
+        ))
+    ));
+    finish(mspy_core::Detail::None, cx);
+    assert!(matches!(
+        requests.try_recv(),
+        Ok((2, Command::BrowsePack(PackId(1))))
+    ));
+    finish(
+        mspy_core::Detail::Words {
+            pack,
+            rows: [entry].into(),
+        },
+        cx,
+    );
+    handle
+        .update(cx, |s, _, cx| {
+            assert_eq!(s.value(QUERY, cx), "pin");
+            assert!(s.editing_word.is_none());
+            assert!(
+                [WORD, PINYIN, WEIGHT]
+                    .iter()
+                    .all(|&i| s.value(i, cx).is_empty())
+            );
+            assert_eq!(s.driver.read(cx).banner, Some(("已更新词条".into(), false)));
+            assert!(s.submit(
+                Command::DeleteWords {
+                    pack,
+                    ids: vec![RowId(99)]
+                },
+                cx
+            ));
+        })
+        .unwrap();
+    assert!(matches!(
+        requests.try_recv(),
+        Ok((2, Command::DeleteWords { .. }))
+    ));
+    finish(mspy_core::Detail::None, cx);
+    assert!(matches!(
+        requests.try_recv(),
+        Ok((2, Command::BrowsePack(PackId(1))))
+    ));
+    finish(
+        mspy_core::Detail::Words {
+            pack,
+            rows: Arc::default(),
+        },
+        cx,
+    );
+    draw(cx);
 }

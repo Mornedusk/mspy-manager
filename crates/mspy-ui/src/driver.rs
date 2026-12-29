@@ -14,7 +14,7 @@ pub struct Driver {
     tx: async_channel::Sender<(u64, Command)>,
     pub view: Option<Arc<ViewData>>,
     pub preview: Option<Preview>,
-    pub words: Option<(PackId, Arc<[Word]>)>,
+    pub words: Option<(PackId, Arc<[WordRow]>)>,
     pub banner: Option<(String, bool)>,
     pub appearance: Appearance,
     pub pending: Option<Command>,
@@ -28,7 +28,7 @@ pub struct Driver {
 impl EventEmitter<Finished> for Driver {}
 
 pub fn dirty_count(slots: &[Slot], packs_dirty: bool) -> usize {
-    slots.len() + usize::from(packs_dirty)
+    slots.len() + usize::from(packs_dirty && !slots.contains(&Slot::Udl))
 }
 
 pub fn run(mut engine: Engine, desktop: Desktop, launch: Launch) -> Result<()> {
@@ -347,6 +347,7 @@ impl Driver {
                 }
             }
             Ok(reply) => {
+                let refreshing_words = matches!(&command, Command::BrowsePack(id) if self.words.as_ref().is_some_and(|(open, _)| open == id));
                 let old = self.settings();
                 let first = self.view.is_none();
                 let new = reply.view.settings.clone();
@@ -368,19 +369,17 @@ impl Driver {
                         self.words = Some((pack, rows));
                         None
                     }
-                    Detail::Exported(n) if matches!(command, Command::ExportBundle { .. }) => {
-                        Some(format!("已导出完整迁移包（含 {n} 项短语与词库包）"))
-                    }
+                    Detail::Exported(n) if matches!(command, Command::ExportBundle { .. }) => Some(
+                        format!("已导出迁移包，含分组、词库与应用设置（共 {n} 项短语和词库包）。"),
+                    ),
                     Detail::Exported(n) if matches!(command, Command::ExportUdl { .. }) => {
                         Some(format!("已导出 {n} 条词库词条"))
                     }
                     Detail::Exported(n) => Some(format!("已导出 {n} 条短语")),
                     Detail::BundleImported { phrases, packs } => Some(if phrases + packs > 0 {
-                        format!(
-                            "已导入 {phrases} 条短语与 {packs} 个词库包，点击「立即生效」写入输入法。"
-                        )
+                        format!("已恢复分组和设置，新增 {phrases} 条短语与 {packs} 个词库包。")
                     } else {
-                        "迁移包中的短语与词库包均已存在，已同步应用设置。".into()
+                        "已恢复迁移包设置，没有新增短语或词库包。".into()
                     }),
                     Detail::Applied { report } => {
                         warning |= report.warning.is_some() || report.reload != Reload::Observed;
@@ -399,7 +398,50 @@ impl Driver {
                         )
                     }
                     Detail::None => match command {
-                        Command::Discard => Some("已放弃暂存的更改".into()),
+                        Command::Discard => Some("已重新读取输入法，本地短语和词库已保留。".into()),
+                        Command::CreatePartition { kind, ref name } => Some(format!(
+                            "已新建{}「{name}」",
+                            if kind == PartitionKind::Phrase {
+                                "短语分组"
+                            } else {
+                                "词库"
+                            }
+                        )),
+                        Command::RenamePartition { ref name, .. } => {
+                            Some(format!("已重命名为「{name}」"))
+                        }
+                        Command::MovePartition { .. } => Some("已调整优先级".into()),
+                        Command::EnablePack { id, enabled } => {
+                            let name = self
+                                .view
+                                .as_ref()
+                                .and_then(|v| {
+                                    v.phrase_groups
+                                        .iter()
+                                        .chain(v.packs.iter())
+                                        .find(|p| p.id == id)
+                                })
+                                .map_or("分区", |p| p.name.as_str());
+                            Some(format!(
+                                "已{}「{name}」",
+                                if enabled { "启用" } else { "停用" }
+                            ))
+                        }
+                        Command::UninstallPack(_) => Some("已删除分区及其全部条目。".into()),
+                        Command::PutWord { id, .. } => Some(
+                            if id.is_some() {
+                                "已更新词条"
+                            } else {
+                                "已添加词条"
+                            }
+                            .into(),
+                        ),
+                        Command::DeleteWords { ref ids, .. } => {
+                            Some(format!("已删除 {} 个词条", ids.len()))
+                        }
+                        Command::PutPhrase { .. } => Some("短语已保存到本地".into()),
+                        Command::DeletePhrases(_) => Some("已删除短语".into()),
+                        Command::AcceptImport { .. } => Some("已导入本地词库。".into()),
                         Command::SaveSettings(_) => Some("设置已保存".into()),
                         Command::Load | Command::CancelImport(_) => None,
                         _ if self.dirty() > 0 => {
@@ -413,7 +455,7 @@ impl Driver {
                 }
                 if !notices.is_empty() {
                     self.banner = Some((notices.join("  ·  "), warning))
-                } else if !first {
+                } else if !first && !refreshing_words {
                     self.banner = None
                 }
                 if first || new.tray != old.tray || new.quick_add_hotkey != old.quick_add_hotkey {
@@ -444,21 +486,22 @@ struct Stamp {
 }
 
 pub enum Source {
-    Phrases(Arc<[PhraseRow]>, bool),
-    Words(Arc<[Word]>),
+    Phrases(Arc<[PhraseRow]>, Option<PackId>, bool),
+    Words(Arc<[WordRow]>),
     Candidates(Arc<[Candidate]>, Slot),
 }
 impl Source {
     fn filter(self, query: &str) -> Vec<usize> {
         match self {
-            Self::Phrases(rows, conflict) => {
+            Self::Phrases(rows, group, conflicts_only) => {
                 let mut ids = filter_phrases(&rows, query);
-                if conflict {
-                    ids.retain(|i| rows[*i].conflict)
-                }
+                ids.retain(|&i| {
+                    group.is_none_or(|id| rows[i].group_id == id)
+                        && (!conflicts_only || rows[i].conflict)
+                });
                 ids
             }
-            Self::Words(rows) => filter_words(&rows, query),
+            Self::Words(rows) => filter_word_rows(&rows, query),
             Self::Candidates(rows, slot) => {
                 let q = query.trim().to_lowercase();
                 rows.iter()
@@ -511,7 +554,7 @@ impl Search {
         self.count = 0;
         if q.trim().is_empty() {
             match &source {
-                Source::Phrases(rows, false) => {
+                Source::Phrases(rows, None, false) => {
                     self.count = rows.len();
                     return;
                 }
@@ -545,6 +588,32 @@ pub(crate) fn fixture(
     async_channel::Receiver<(u64, Command)>,
 ) {
     let (tx, requests) = async_channel::bounded(1);
+    let groups = [
+        Pack {
+            id: PackId(2),
+            kind: PartitionKind::Phrase,
+            name: "自建短语".into(),
+            source: SourceKind::Manual,
+            builtin: true,
+            priority: 10,
+            enabled: true,
+            revision: 1,
+            words: 50_000,
+            contributed: 50_000,
+        },
+        Pack {
+            id: PackId(3),
+            kind: PartitionKind::Phrase,
+            name: "搜狗导入".into(),
+            source: SourceKind::Sogou,
+            builtin: false,
+            priority: 20,
+            enabled: true,
+            revision: 1,
+            words: 50_000,
+            contributed: 50_000,
+        },
+    ];
     let view = ViewData {
         revision: 1,
         dirty: vec![],
@@ -563,17 +632,29 @@ pub(crate) fn fixture(
             })
             .collect(),
         phrases: (1..=100_000)
-            .map(|i| PhraseRow {
-                id: RowId(i),
-                phrase: Phrase {
-                    code: "ms".into(),
-                    text: format!("拼音测试 {i}"),
-                    rank: 1,
-                },
-                conflict: i % 3 == 0,
+            .map(|i| {
+                let group = &groups[usize::from(i > 50_000)];
+                PhraseRow {
+                    id: RowId(i),
+                    group_id: group.id,
+                    group_name: group.name.clone(),
+                    group_source: group.source,
+                    enabled: group.enabled,
+                    phrase: Phrase {
+                        code: "ms".into(),
+                        text: format!("拼音测试 {i}"),
+                        rank: 1,
+                    },
+                    conflict: i % 3 == 0,
+                }
             })
             .collect(),
+        phrase_groups: groups.into(),
         packs: vec![Pack {
+            kind: PartitionKind::Dict,
+            source: SourceKind::Manual,
+            builtin: false,
+            priority: 10,
             id: PackId(1),
             name: "示例词库".into(),
             enabled: true,
@@ -619,7 +700,51 @@ mod tests {
     fn metadata_only_edits_require_confirmation() {
         assert_eq!(dirty_count(&[], false), 0);
         assert_eq!(dirty_count(&[], true), 1);
+        assert_eq!(dirty_count(&[Slot::Udl], true), 1);
         assert_eq!(dirty_count(&[Slot::Udp, Slot::History], true), 3)
+    }
+    #[test]
+    fn phrase_filters_intersect_without_losing_source_indices() {
+        let rows: Arc<[PhraseRow]> = (0..5)
+            .map(|i| PhraseRow {
+                id: RowId(i),
+                group_id: PackId(i % 2),
+                group_name: format!("分组{}", i % 2),
+                group_source: SourceKind::Manual,
+                enabled: i != 2,
+                phrase: Phrase {
+                    text: "测试".into(),
+                    code: if i < 4 { "cs" } else { "other" }.into(),
+                    rank: 1,
+                },
+                conflict: i > 0,
+            })
+            .collect();
+        assert_eq!(
+            Source::Phrases(rows.clone(), Some(PackId(0)), true).filter("CS"),
+            [2]
+        );
+        assert_eq!(
+            Source::Phrases(rows.clone(), Some(PackId(1)), false).filter(""),
+            [1, 3]
+        );
+        assert_eq!(Source::Phrases(rows, None, true).filter("分组0"), [2, 4]);
+    }
+    #[test]
+    fn word_rows_match_text_or_spaced_and_joined_pinyin() {
+        let rows: Arc<[WordRow]> = [WordRow {
+            id: RowId(9),
+            word: Word {
+                text: "拼音".into(),
+                syllables: vec!["pin".into(), "yin".into()],
+                weight: None,
+            },
+        }]
+        .into();
+        for q in ["拼音", "PIN YIN", "pinyin"] {
+            assert_eq!(Source::Words(rows.clone()).filter(q), [0]);
+        }
+        assert!(Source::Words(rows).filter("测试").is_empty());
     }
     #[test]
     fn late_results_cannot_replace_new_query_or_data() {

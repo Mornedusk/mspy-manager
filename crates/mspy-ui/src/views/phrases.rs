@@ -1,4 +1,5 @@
 use super::*;
+use mspy_core::PhraseRow;
 
 pub(super) const MAX_PHRASE_LEN: usize = 500;
 
@@ -52,7 +53,7 @@ impl Shell {
                         "new",
                         "＋ 新建短语",
                         Standard,
-                        write && ready,
+                        ready,
                         cx.listener(|s, _, w, cx| s.edit_phrase(None, w, cx)),
                     )
                     .aria_keyshortcuts("Control+N"),
@@ -62,7 +63,7 @@ impl Shell {
                     "import",
                     "导入",
                     Standard,
-                    write && ready,
+                    ready,
                     cx.listener(|s, _, w, cx| s.choose(Dialog::ImportPhrases, None, w, cx)),
                 ))
                 .child(button(
@@ -70,128 +71,144 @@ impl Shell {
                     "export",
                     "导出  ﹀",
                     Standard,
-                    ready && !v.phrases.is_empty(),
+                    ready && readable(v, Slot::Udp) && !v.phrases.is_empty(),
                     cx.listener(|s, _, w, cx| s.present(Panel::Export(ExportKind::Phrases), w, cx)),
+                )),
+        );
+        body = body.child(
+            toolbar()
+                .items_start()
+                .child(self.group_chips(v, None, cx).flex_1().min_w_0())
+                .child(button(
+                    p,
+                    "groups",
+                    "管理分组",
+                    Standard,
+                    ready,
+                    cx.listener(|s, _, w, cx| {
+                        s.start_name(Panel::Groups, "", w, cx);
+                    }),
                 )),
         );
         if !write {
             body = body.child(info(
                 p,
-                format!("短语只读 · {}", reason(v, Slot::Udp)),
+                format!(
+                    "仅可编辑本地短语，无法同步到输入法 · {}",
+                    reason(v, Slot::Udp)
+                ),
                 true,
             ))
         }
         let rows = v.phrases.clone();
-        let list =
-            uniform_list(
-                "phrases",
-                self.search.count,
-                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .map(|i| {
-                            let item = &rows[s.search.index(i)];
-                            let id = item.id;
-                            let value = item.phrase.clone();
-                            let selected = s.selected_id == Some(id);
-                            let row_group: SharedString = format!("phrase-{i}").into();
-                            list_row(p, i, selected)
-                                .group(row_group.clone())
-                                .cursor_pointer()
-                                .child(
-                                    div()
-                                        .w(px(106.))
-                                        .truncate()
-                                        .child(
-                                            div()
-                                                .px(px(8.))
-                                                .rounded(px(4.))
-                                                .bg(p.selected)
-                                                .truncate()
-                                                .child(value.code.clone()),
-                                        )
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if p.hc { p.text } else { p.accent }),
-                                )
-                                .child(
-                                    row()
-                                        .w(px(24.))
-                                        .h(px(22.))
-                                        .rounded(px(4.))
-                                        .bg(p.hover)
-                                        .justify_center()
-                                        .child(value.rank.to_string()),
-                                )
-                                .child(
-                                    grow()
-                                        .truncate()
-                                        .child(value.text.replace(['\r', '\n'], " ")),
-                                )
-                                .when(item.conflict, |r| r.child(badge(p, p.warning, "冲突")))
-                                .when(write, |r| {
-                                    let phrase = value.clone();
-                                    r.child(
-                                        row()
-                                            .gap(px(4.))
-                                            .child(
-                                                button(
-                                                    p,
-                                                    "edit",
-                                                    "编辑",
-                                                    Ghost,
-                                                    ready,
-                                                    cx.listener(move |s, _, w, cx| {
-                                                        s.edit_phrase(
-                                                            Some((id, phrase.clone())),
-                                                            w,
-                                                            cx,
-                                                        )
-                                                    }),
-                                                )
-                                                .px(px(8.))
-                                                .when(!selected, |b| {
-                                                    let g = row_group.clone();
-                                                    b.opacity(0.)
-                                                        .group_hover(g, |b| b.opacity(1.))
-                                                        .focus(|b| b.opacity(1.))
-                                                }),
-                                            )
-                                            .child(
-                                                button(
-                                                    p,
-                                                    "delete",
-                                                    "删除",
-                                                    Danger,
-                                                    ready,
-                                                    cx.listener(move |s, _, w, cx| {
-                                                        s.present(
-                                                            Panel::Confirm(Confirm::Delete(id)),
-                                                            w,
-                                                            cx,
-                                                        )
-                                                    }),
-                                                )
-                                                .px(px(8.))
-                                                .when(!selected, |b| {
-                                                    let g = row_group.clone();
-                                                    b.opacity(0.)
-                                                        .group_hover(g, |b| b.opacity(1.))
-                                                        .focus(|b| b.opacity(1.))
-                                                }),
-                                            ),
+        let list = uniform_list(
+            "phrases",
+            self.search.count,
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|i| {
+                        let index = s.search.index(i);
+                        let item = &rows[index];
+                        let id = item.id;
+                        let value = &item.phrase;
+                        let entries = rows.clone();
+                        let open = move |s: &mut Shell, w: &mut Window, cx: &mut Context<Shell>| {
+                            s.edit_phrase(Some(&entries[index]), w, cx)
+                        };
+                        let edit = open.clone();
+                        let selected = s.selected_id == Some(id);
+                        let row_group: SharedString = format!("phrase-{i}").into();
+                        list_row(p, i, selected)
+                            .group(row_group.clone())
+                            .when(!item.enabled && !p.hc, |r| r.opacity(0.68))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .w(px(106.))
+                                    .truncate()
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .rounded(px(4.))
+                                            .bg(p.selected)
+                                            .truncate()
+                                            .child(value.code.clone()),
                                     )
-                                })
-                                .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                                    s.select(i, w, cx);
-                                    if e.click_count() == 2 && write && ready {
-                                        s.edit_phrase(Some((id, value.clone())), w, cx)
-                                    }
-                                }))
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(&self.scroll)
-            .size_full();
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if p.hc { p.text } else { p.accent }),
+                            )
+                            .child(
+                                row()
+                                    .w(px(24.))
+                                    .h(px(22.))
+                                    .rounded(px(4.))
+                                    .bg(p.hover)
+                                    .justify_center()
+                                    .child(value.rank.to_string()),
+                            )
+                            .child(
+                                grow()
+                                    .truncate()
+                                    .child(value.text.replace(['\r', '\n'], " ")),
+                            )
+                            .when(s.group_filter.is_none(), |r| {
+                                r.child(
+                                    caption(p, item.group_name.clone())
+                                        .truncate()
+                                        .max_w(px(120.))
+                                        .rounded_full()
+                                        .bg(p.hover)
+                                        .px(px(8.))
+                                        .py(px(3.)),
+                                )
+                            })
+                            .when(item.conflict, |r| r.child(badge(p, p.warning, "冲突")))
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .child(row_action(
+                                        button(
+                                            p,
+                                            "edit",
+                                            "编辑",
+                                            Ghost,
+                                            ready,
+                                            cx.listener(move |s, _, w, cx| edit(s, w, cx)),
+                                        ),
+                                        &row_group,
+                                        selected,
+                                    ))
+                                    .child(row_action(
+                                        button(
+                                            p,
+                                            "delete",
+                                            "删除",
+                                            Danger,
+                                            ready,
+                                            cx.listener(move |s, _, w, cx| {
+                                                s.present(
+                                                    Panel::Confirm(Confirm::Delete(id)),
+                                                    w,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                        &row_group,
+                                        selected,
+                                    )),
+                            )
+                            .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                                s.select(i, w, cx);
+                                if e.click_count() == 2 && ready {
+                                    open(s, w, cx)
+                                }
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
         body.child(
             toolbar()
                 .px(px(12.))
@@ -205,14 +222,15 @@ impl Shell {
     }
     pub(super) fn draft_dirty(&self, cx: &App) -> bool {
         self.draft.as_ref().is_some_and(|d| {
-            d.original.code != self.value(CODE, cx)
+            d.group != d.original_group
+                || d.original.code != self.value(CODE, cx)
                 || d.original.text != self.value(TEXT, cx)
                 || d.original.rank != self.rank
         })
     }
     pub(super) fn edit_phrase(
         &mut self,
-        item: Option<(RowId, Phrase)>,
+        item: Option<&PhraseRow>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -220,13 +238,14 @@ impl Shell {
             self.present(Panel::Confirm(Confirm::NewDraft), w, cx);
             return;
         }
-        if !self.data(cx).is_some_and(|v| writable(&v, Slot::Udp)) {
-            self.driver.update(cx, |d, cx| {
-                d.banner = Some(("自定义短语目前为只读。".into(), true));
-                cx.notify()
-            });
+        let Some(v) = self.data(cx) else { return };
+        let Some(group) = item
+            .map(|r| r.group_id)
+            .or(self.group_filter)
+            .or_else(|| v.phrase_groups.iter().find(|g| g.builtin).map(|g| g.id))
+        else {
             return;
-        }
+        };
         if self.page != Page::Phrases {
             self.navigate(Page::Phrases, w, cx)
         }
@@ -242,12 +261,17 @@ impl Shell {
                     rank: 1,
                 },
             ),
-            |(id, v)| (Some(id), v),
+            |row| (Some(row.id), row.phrase.clone()),
         );
         self.set(CODE, &original.code, w, cx);
         self.set(TEXT, &original.text, w, cx);
         self.rank = original.rank;
-        self.draft = Some(Draft { id, original });
+        self.draft = Some(Draft {
+            id,
+            original,
+            group,
+            original_group: group,
+        });
         self.error = None;
         self.focus(CODE, w, cx);
         cx.notify();
@@ -259,7 +283,16 @@ impl Shell {
             return;
         }
         match validate(self.value(CODE, cx), self.value(TEXT, cx), self.rank) {
-            Ok(value) => self.apply_after = self.submit(Command::PutPhrase { id, value }, cx),
+            Ok(value) => {
+                self.apply_after = self.submit(
+                    Command::PutPhrase {
+                        id,
+                        group: Some(draft.group),
+                        value,
+                    },
+                    cx,
+                )
+            }
             Err(msg) => self.error = Some(msg.into()),
         }
         self.apply_after &= apply;
@@ -275,6 +308,15 @@ impl Shell {
             } else {
                 "新建短语"
             }))
+            .when_some(self.data(cx), |panel, v| {
+                panel.child(
+                    col()
+                        .flex_shrink_0()
+                        .gap(px(6.))
+                        .child("所属分组")
+                        .child(self.group_chips(&v, Some(d), cx)),
+                )
+            })
             .child(
                 col()
                     .gap(px(6.))
@@ -317,7 +359,7 @@ impl Shell {
                     .when(self.value(TEXT, cx).encode_utf16().count() > 64, |c| {
                         c.child(caption(
                             p,
-                            "超过 64 字时微软拼音引擎可正常输出，仅 Windows 原生设置页会截断显示。",
+                            "超过 64 字时，Windows 设置页可能只显示部分内容。",
                         ))
                     }),
             )
@@ -328,7 +370,7 @@ impl Shell {
             })
             .child(caption(
                 p,
-                "保存后可继续编辑其他条目。Ctrl+S 会保存并应用全部暂存更改。",
+                "回车换行，可保留空行。Ctrl+S 保存并应用全部更改。",
             ))
             .child(
                 toolbar()
@@ -356,7 +398,7 @@ impl Shell {
                     .child(button(
                         p,
                         "save",
-                        "保存并暂存",
+                        "保存到本地",
                         Primary,
                         ready,
                         cx.listener(|s, _, _, cx| s.save_phrase(false, cx)),

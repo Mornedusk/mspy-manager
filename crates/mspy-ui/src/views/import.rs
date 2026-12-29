@@ -1,6 +1,5 @@
 use super::*;
 use raw_window_handle::HasWindowHandle;
-use std::path::Path;
 
 impl ExportKind {
     fn formats(self) -> &'static [(&'static str, Dialog, Format)] {
@@ -63,6 +62,9 @@ impl Shell {
                         s.picking = false;
                         // A forwarded launch or quit can replace the panel.
                         let active = match dialog {
+                            Dialog::ImportPhrases if update.is_some() => {
+                                matches!(s.panel, Some(Panel::Groups))
+                            }
                             Dialog::ImportPack
                             | Dialog::ImportPhrases
                             | Dialog::ImportBundle
@@ -104,15 +106,22 @@ impl Shell {
                 })
             }
             Ok(Some(path)) => match dialog {
-                Dialog::ImportPack if update.is_none() => {
-                    let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                    self.set(NAME, &name, w, cx);
-                    self.present(Panel::Name(path), w, cx);
-                    self.fields[NAME].update(cx, |f, cx| f.select_all(w, cx));
-                }
                 Dialog::ImportPhrases | Dialog::ImportPack => {
-                    let target = update.map_or(Target::Phrases, Target::UpdatePack);
-                    self.preview(path, target, cx)
+                    if let Some(id) = update {
+                        self.preview(path, Target::UpdatePack(id), cx)
+                    } else {
+                        let kind = if dialog == Dialog::ImportPhrases {
+                            PartitionKind::Phrase
+                        } else {
+                            PartitionKind::Dict
+                        };
+                        let name = path
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        self.start_name(Panel::Name(kind, path), &name, w, cx);
+                    }
                 }
                 Dialog::ExportBundle => {
                     self.submit(Command::ExportBundle { path }, cx);
@@ -132,23 +141,68 @@ impl Shell {
         cx.notify()
     }
     fn preview(&mut self, path: PathBuf, target: Target, cx: &mut Context<Self>) {
-        self.import_file = Some(path.clone());
-        self.submit(
-            Command::PreviewImport(ImportRequest {
-                path,
-                target,
-                format: Format::Auto,
-            }),
-            cx,
-        );
+        let request = ImportRequest {
+            path,
+            target,
+            format: Format::Auto,
+        };
+        self.import_file = Some(request.clone());
+        self.submit(Command::PreviewImport(request), cx);
     }
-    pub(super) fn name_panel(&self, path: &Path, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn start_name(
+        &mut self,
+        panel: Panel,
+        name: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.present(panel, w, cx);
+        self.set(NAME, name, w, cx);
+        self.fields[NAME].update(cx, |f, cx| f.select_all(w, cx));
+    }
+    pub(super) fn submit_name(&mut self, cx: &mut Context<Self>) {
+        let name = self.value(NAME, cx).trim().to_owned();
+        if self.fields[NAME].read(cx).composing() || self.busy(cx) {
+            return;
+        }
+        if name.is_empty() || name.chars().count() > 256 {
+            self.error = Some("名称须为 1–256 个字符。".into());
+            cx.notify();
+            return;
+        }
+        let command = match &self.panel {
+            Some(Panel::Name(kind, path)) => {
+                let target = match kind {
+                    PartitionKind::Phrase => Target::NewPhraseGroup(name),
+                    PartitionKind::Dict => Target::NewPack(name),
+                };
+                return self.preview(path.clone(), target, cx);
+            }
+            Some(Panel::Rename(id)) => Command::RenamePartition { id: *id, name },
+            Some(Panel::NewPartition(kind)) => Command::CreatePartition { kind: *kind, name },
+            Some(Panel::Groups) => Command::CreatePartition {
+                kind: PartitionKind::Phrase,
+                name,
+            },
+            _ => return,
+        };
+        self.submit(command, cx);
+    }
+    pub(super) fn name_panel(&self, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.p;
-        let path = path.to_owned();
         let enabled = !self.busy(cx);
-        modal(p, "导入新词库")
-            .child(caption(p, path.display().to_string()).truncate())
-            .child("词库名称")
+        let (title, action) = match self.panel {
+            Some(Panel::Name(PartitionKind::Phrase, _)) => ("导入新短语分组", "预览短语"),
+            Some(Panel::Name(PartitionKind::Dict, _)) => ("导入新词库", "预览词条"),
+            Some(Panel::NewPartition(PartitionKind::Phrase)) => ("新建短语分组", "新建"),
+            Some(Panel::NewPartition(PartitionKind::Dict)) => ("新建词库", "新建"),
+            _ => ("重命名", "保存"),
+        };
+        modal(p, title)
+            .when_some(self.import_path(), |panel, path| {
+                panel.child(caption(p, path).truncate())
+            })
+            .child("名称")
             .child(self.fields[NAME].clone())
             .child(
                 toolbar()
@@ -163,24 +217,27 @@ impl Shell {
                     ))
                     .child(button(
                         p,
-                        "preview",
-                        "预览词条",
+                        "submit-name",
+                        action,
                         Primary,
                         enabled && !self.value(NAME, cx).trim().is_empty(),
-                        cx.listener(move |s, _, _, cx| {
-                            let name = s.value(NAME, cx).trim().to_owned();
-                            s.preview(path.clone(), Target::NewPack(name), cx)
-                        }),
+                        cx.listener(|s, _, _, cx| s.submit_name(cx)),
                     )),
             )
+    }
+    fn import_path(&self) -> Option<String> {
+        match &self.panel {
+            Some(Panel::Name(_, path)) => Some(path.display().to_string()),
+            _ => None,
+        }
     }
     pub(super) fn export_panel(&self, kind: ExportKind, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.p;
         let enabled = !self.busy(cx);
         let (title, description) = match kind {
             ExportKind::Phrases => (
-                "导出全部短语",
-                "选择文件格式，导出当前短语（包含已暂存的更改）。",
+                "导出合并短语",
+                "导出已启用分组中的合并短语。完整保留分组请在设置中导出迁移包。",
             ),
             ExportKind::Udl => ("导出词库", "选择文件格式，导出当前微软拼音用户词库。"),
         };
@@ -211,9 +268,30 @@ impl Shell {
         let preview = self.driver.read(cx).preview.as_ref()?;
         let token = preview.token;
         let enabled = !self.busy(cx);
-        let file = self.import_file.as_ref().map_or(String::new(), |path| {
-            format!("{}  ·  自动识别格式", path.display())
+        let file = self.import_file.as_ref().map_or(String::new(), |req| {
+            format!("{}  ·  自动识别格式", req.path.display())
         });
+        let target = self.import_file.as_ref().map(|req| &req.target);
+        let destination = match target {
+            Some(Target::UpdatePack(id)) => self.data(cx).and_then(|v| {
+                v.phrase_groups
+                    .iter()
+                    .chain(v.packs.iter())
+                    .find(|p| p.id == *id)
+                    .map(|p| {
+                        info(
+                            self.p,
+                            format!("确认导入将替换「{}」中的全部 {} 条内容。", p.name, p.words),
+                            true,
+                        )
+                    })
+            }),
+            Some(Target::NewPhraseGroup(name)) => {
+                Some(caption(p, format!("新建短语分组「{name}」")))
+            }
+            Some(Target::NewPack(name)) => Some(caption(p, format!("新建词库「{name}」"))),
+            _ => None,
+        };
         let policies = [
             ConflictPolicy::KeepExisting,
             ConflictPolicy::Replace,
@@ -229,6 +307,7 @@ impl Shell {
             .gap(px(12.))
             .overflow_y_scroll()
             .child(caption(p, file).truncate())
+            .children(destination)
             .child(
                 toolbar().justify_between().children(
                     [
@@ -285,7 +364,7 @@ impl Shell {
                     ))
                     .when(current == 1, |b| {
                         b.child(
-                            caption(p, "只替换已预览的短语冲突，不覆盖自学习词条。")
+                            caption(p, "文件内输入码和候选位相同时，保留最后一条。")
                                 .text_color(p.warning),
                         )
                     })
@@ -332,7 +411,11 @@ impl Shell {
                     .child(button(
                         p,
                         "accept",
-                        "确认并暂存",
+                        if matches!(target, Some(Target::UpdatePack(_))) {
+                            "确认替换"
+                        } else {
+                            "确认导入"
+                        },
                         Primary,
                         enabled,
                         cx.listener(move |s, _, _, cx| {

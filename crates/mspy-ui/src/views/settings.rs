@@ -95,7 +95,7 @@ impl Shell {
         let migration = card(p).child(setting(
             p,
             "整包备份与换机迁移",
-            "将本软件维护的全部自定义短语、词库包（含启停状态）与应用设置导出为单个 .mspy.json 文件，在新电脑导入即可继续使用。",
+            "将全部短语分组、词库包和应用设置导出为 .mspy.json 文件。换机导入后可保留来源、优先级和启停状态。",
             row()
                 .gap(px(8.))
                 .child(button(

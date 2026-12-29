@@ -1,4 +1,7 @@
 use super::*;
+fn builtin_disabled(view: &ViewData) -> bool {
+    view.phrase_groups.iter().any(|g| g.builtin && !g.enabled)
+}
 impl Shell {
     pub(super) fn quick_submit(&mut self, cx: &mut Context<Self>) {
         if self.busy(cx)
@@ -8,7 +11,10 @@ impl Shell {
         {
             return;
         }
-        if !self.data(cx).is_some_and(|v| writable(&v, Slot::Udp)) {
+        if !self
+            .data(cx)
+            .is_some_and(|v| writable(&v, Slot::Udp) && !builtin_disabled(&v))
+        {
             return;
         }
         let rank = self.value(RANK, cx).trim().parse().unwrap_or(0);
@@ -23,10 +29,13 @@ impl Shell {
     pub(super) fn quick_view(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
         let d = self.driver.read(cx);
-        let blocked = d.dirty() > 0 || d.preview.is_some();
+        let disabled = d.view.as_deref().is_some_and(builtin_disabled);
+        let blocked = disabled || d.dirty() > 0 || d.preview.is_some();
         let write = d.view.as_ref().is_some_and(|v| writable(v, Slot::Udp));
-        let message = if blocked {
-            "请先在主窗口处理暂存更改或导入预览。".into()
+        let message = if disabled {
+            "内置短语分组已停用，请先在主窗口的「管理分组」中启用。".into()
+        } else if blocked {
+            "请先在主窗口处理待生效更改或导入预览。".into()
         } else if let Some(err) = &self.error {
             err.clone()
         } else if d.busy() {
