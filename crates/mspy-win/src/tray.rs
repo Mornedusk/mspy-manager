@@ -1,12 +1,12 @@
 use crate::{
     DesktopEvent, Launch,
-    appearance::accent,
     native::{platform, win_error},
 };
 use mspy_core::{ErrorKind, Result};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
                 MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
@@ -18,11 +18,13 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 
 pub(super) const CALLBACK: u32 = WM_APP + 10;
 pub(super) const ID: usize = 1;
+const ICON_RES_ID: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
+const FALLBACK_PNG: &[u8] = include_bytes!("../../../assets/icon_64.png");
 
 struct Icon(HICON);
 #[test]
@@ -31,66 +33,84 @@ fn private_icon_creation() {
     assert!(!icon.0.is_invalid());
 }
 
-#[test]
-fn glyph_has_top_down_rows() {
-    use windows::Win32::Graphics::Gdi::{DeleteObject, GetBitmapBits};
-    let icon = Icon::new().unwrap();
-    let mut info = ICONINFO::default();
-    let mut pixels = [0u32; 32 * 32];
-    // SAFETY: GetIconInfo gives us two owned bitmaps. Read at most the
-    // buffer length and release both copies before checking the pixels.
-    let count = unsafe {
-        GetIconInfo(icon.0, &mut info).unwrap();
-        let count = GetBitmapBits(
-            info.hbmColor,
-            size_of_val(&pixels) as i32,
-            pixels.as_mut_ptr().cast(),
-        );
-        let _ = DeleteObject(info.hbmMask.into());
-        let _ = DeleteObject(info.hbmColor.into());
-        count
-    };
-    assert_eq!(count as usize, size_of_val(&pixels));
-    // Row 9 is the upper horizontal stroke. Its mirror lies below the glyph.
-    assert_eq!(pixels[9 * 32 + 10], 0xffffffff);
-    assert_eq!(pixels[22 * 32 + 10], pixels[23 * 32 + 10]);
-}
 impl Drop for Icon {
     fn drop(&mut self) {
-        // SAFETY: this is a private CreateIcon result, never a shared resource.
+        // SAFETY: this is a private owned HICON from LoadImageW(LR_DEFAULTCOLOR)
+        // or CreateIconFromResourceEx, never a shared resource.
         unsafe {
             let _ = DestroyIcon(self.0);
         }
     }
 }
+
+pub(crate) fn apply_window_icons(hwnd: HWND) {
+    // SAFETY: loading shared icon resources from the current module does not
+    // require destroying the returned handles; SendMessageW applies them synchronously.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else {
+            return;
+        };
+        let small_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let small_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        if let Ok(small) = LoadImageW(
+            Some(module.into()),
+            ICON_RES_ID,
+            IMAGE_ICON,
+            small_cx,
+            small_cy,
+            LR_SHARED,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small.0 as isize)),
+            );
+        }
+        let big_cx = GetSystemMetrics(SM_CXICON).max(32);
+        let big_cy = GetSystemMetrics(SM_CYICON).max(32);
+        if let Ok(big) = LoadImageW(
+            Some(module.into()),
+            ICON_RES_ID,
+            IMAGE_ICON,
+            big_cx,
+            big_cy,
+            LR_SHARED,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big.0 as isize)),
+            );
+        }
+    }
+}
+
 impl Icon {
     fn new() -> Result<Self> {
-        let color = accent().unwrap_or(0x0067c0);
-        let mut pixels = [0u32; 32 * 32];
-        let mut mask = [0u8; 32 * 4];
-        // Top-down BGRA image. A white 中 on a rounded accent tile, with
-        // a monochrome AND mask for shells that ignore the alpha channel.
-        for y in 0usize..32 {
-            for x in 0usize..32 {
-                let row = y;
-                let dx = x.abs_diff(x.clamp(8, 23));
-                let dy = y.abs_diff(y.clamp(8, 23));
-                if dx * dx + dy * dy > 49 {
-                    mask[row * 4 + x / 8] |= 0x80 >> (x % 8);
-                    continue;
-                }
-                let ink = ((6..26).contains(&x)
-                    && (9..22).contains(&y)
-                    && (!(9..23).contains(&x) || !(12..19).contains(&y)))
-                    || ((14..18).contains(&x) && (5..27).contains(&y));
-                pixels[row * 32 + x] = if ink { 0xffffffff } else { 0xff000000 | color };
+        // SAFETY: GetSystemMetrics and LoadImageW read system metrics and our
+        // embedded icon resource (ID 1) without sharing it; fallback decodes the
+        // embedded PNG icon bytes via CreateIconFromResourceEx.
+        unsafe {
+            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            if let Ok(module) = GetModuleHandleW(None)
+                && let Ok(handle) = LoadImageW(
+                    Some(module.into()),
+                    ICON_RES_ID,
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_DEFAULTCOLOR,
+                )
+            {
+                return Ok(Self(HICON(handle.0)));
             }
+            CreateIconFromResourceEx(FALLBACK_PNG, true, 0x0003_0000, cx, cy, LR_DEFAULTCOLOR)
+                .map(Self)
+                .map_err(win_error)
         }
-        // SAFETY: 32 rows with DWORD-aligned strides of 4 and 128 bytes.
-        // CreateIcon copies both arrays synchronously.
-        unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr().cast()) }
-            .map(Self)
-            .map_err(win_error)
     }
     fn data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
         let mut tip = [0u16; 128];

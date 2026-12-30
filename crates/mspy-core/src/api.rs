@@ -221,7 +221,7 @@ impl Default for Settings {
         Self {
             theme: Theme::System,
             backdrop: true,
-            tray: false,
+            tray: true,
             quick_add_hotkey: true,
         }
     }

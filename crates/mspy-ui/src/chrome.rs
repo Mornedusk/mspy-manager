@@ -2,6 +2,18 @@ use crate::{components::controls::row, theme::Palette};
 use gpui::{prelude::*, *};
 use mspy_win::Backdrop;
 use raw_window_handle::HasWindowHandle;
+use std::sync::{Arc, OnceLock};
+
+fn app_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/icon_64.png").to_vec(),
+        ))
+    })
+    .clone()
+}
 
 pub fn options(quick: bool, cx: &App) -> WindowOptions {
     let dimensions = if quick {
@@ -108,17 +120,7 @@ pub fn titlebar(p: Palette, dirty: bool, quick: bool, max: bool) -> Div {
                 .gap(px(10.))
                 .pl(px(16.))
                 .window_control_area(Drag)
-                .child(
-                    row()
-                        .justify_center()
-                        .size(px(22.))
-                        .rounded(px(5.))
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(p.accent)
-                        .text_color(p.on_accent)
-                        .child("拼"),
-                )
+                .child(img(app_icon()).size(px(20.)).flex_shrink_0())
                 .child(div().text_size(px(12.)).child(title))
                 .when(dirty, |e| {
                     e.child(div().rounded_full().size(px(6.)).bg(p.accent))

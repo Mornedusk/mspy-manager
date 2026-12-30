@@ -604,7 +604,9 @@ impl Shell {
             self.cancel(w, cx);
             return false;
         }
-        if !self.quick && (self.driver.read(cx).dirty() > 0 || self.draft_dirty(cx)) {
+        let resident = self.driver.read(cx).is_resident();
+        if !self.quick && (self.draft_dirty(cx) || (!resident && self.driver.read(cx).dirty() > 0))
+        {
             self.present(Panel::Confirm(Confirm::Close), w, cx);
             return false;
         }

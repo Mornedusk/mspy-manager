@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg-back" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="55%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="bg-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+    <linearGradient id="bg-front" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#F2F8FF"/>
+      <stop offset="100%" stop-color="#DCEEFF"/>
+    </linearGradient>
+    <linearGradient id="rim-front" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#93C5FD" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="bar1" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="bar2" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="bar3" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Soft ground shadow -->
+  <rect x="66" y="64" width="166" height="174" rx="34" fill="#0F172A" opacity="0.14"/>
+
+  <!-- Layer 1: Back Indigo Partition Card -->
+  <rect x="20" y="20" width="154" height="168" rx="30" fill="url(#bg-back)"/>
+  <rect x="21" y="21" width="152" height="166" rx="29" fill="none" stroke="#93C5FD" stroke-opacity="0.35" stroke-width="2"/>
+
+  <!-- Shadow under Layer 2 -->
+  <rect x="42" y="42" width="158" height="172" rx="31" fill="#0F172A" opacity="0.16"/>
+
+  <!-- Layer 2: Middle Fluent Azure Partition Card -->
+  <rect x="44" y="38" width="158" height="172" rx="30" fill="url(#bg-mid)"/>
+  <rect x="45" y="39" width="156" height="170" rx="29" fill="none" stroke="#BAE6FD" stroke-opacity="0.45" stroke-width="2"/>
+
+  <!-- Shadow under Layer 3 -->
+  <rect x="66" y="62" width="164" height="172" rx="32" fill="#0C4A6E" opacity="0.20"/>
+
+  <!-- Layer 3: Front Frosted Glass Keycap Card -->
+  <rect x="68" y="56" width="164" height="172" rx="30" fill="url(#bg-front)"/>
+  <rect x="69" y="57" width="162" height="170" rx="29" fill="none" stroke="url(#rim-front)" stroke-width="2.5"/>
+
+  <!-- Subtle top glass highlight -->
+  <path d="M 98 58 L 202 58 C 218 58 230 70 230 86 L 230 96 C 188 112 116 112 70 96 L 70 86 C 70 70 82 58 98 58 Z" fill="#FFFFFF" opacity="0.55"/>
+
+  <!-- Geometric Phrase-Expansion Bars -->
+  <rect x="96" y="102" width="52" height="18" rx="9" fill="url(#bar1)"/>
+  <rect x="96" y="136" width="108" height="18" rx="9" fill="url(#bar2)"/>
+  <rect x="96" y="170" width="76" height="18" rx="9" fill="url(#bar3)"/>
+
+  <!-- 4-point Fluent Spark -->
+  <path d="M 190 86 C 191.5 97 195 100.5 206 102 C 195 103.5 191.5 107 190 118 C 188.5 107 185 103.5 174 102 C 185 100.5 188.5 97 190 86 Z" fill="url(#spark)"/>
+</svg>

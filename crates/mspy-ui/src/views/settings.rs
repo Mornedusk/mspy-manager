@@ -81,12 +81,12 @@ impl Shell {
             ))
             .child(setting(
                 p,
-                "系统托盘常驻",
-                "关闭主窗口后仍可使用全局快捷键。",
+                "关闭窗口时隐藏到托盘（后台运行）",
+                "点击窗口 × 后保留在系统托盘后台运行，全局快捷键 Alt+Shift+P 随时可用；右键托盘图标可彻底退出。",
                 toggle(
                     p,
                     "tray",
-                    "系统托盘常驻",
+                    "关闭窗口时隐藏到托盘（后台运行）",
                     settings.tray,
                     ready,
                     cx.listener(|s, _, _, cx| s.save_setting(cx, |v| v.tray = !v.tray)),

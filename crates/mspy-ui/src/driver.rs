@@ -156,6 +156,9 @@ impl Driver {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
+    pub fn is_resident(&self) -> bool {
+        self.resident
+    }
     pub fn settings(&self) -> Settings {
         self.view
             .as_ref()

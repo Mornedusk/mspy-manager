@@ -70,6 +70,7 @@ pub fn appearance() -> Result<Appearance> {
 
 pub fn decorate(owner: WindowHandle<'_>, dark: bool, material: Backdrop) -> Result<Backdrop> {
     let window = hwnd(owner)?;
+    crate::tray::apply_window_icons(window);
     let mode = BOOL::from(dark);
     let corner = DWMWCP_ROUND;
     let requested = match material {
