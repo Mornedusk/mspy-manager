@@ -1,5 +1,7 @@
 # MSPY Manager · 微软拼音词库管理器
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 基于 **Rust + GPUI 0.3.0 + 内置 SQLite** 构建的 Windows 11 原生微软拼音输入法管理工具。绿色单文件（约 8 MiB、零外部 DLL 依赖）、Direct3D 11 + DirectWrite 原生渲染、Win11 Fluent / Mica 外观。
 
 ## 核心架构与特性
@@ -51,3 +53,10 @@ cargo build --release --locked --target x86_64-pc-windows-msvc -p mspy-app --bin
 - `mspy.exe`：打开主窗口
 - `mspy.exe --quick-add`：直接唤出实底圆角多行快速添加浮窗（支持 500 字换行与空行）
 - `mspy.exe --tray`：静默托盘常驻运行
+
+## 许可证
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**（`LicenseRef-MITNC-1.1`，源码可用协议 / Source-Available License，非 OSI 开源协议），详见 [LICENSE](LICENSE)。
+
+- 对所有非排除方（个人、团队、企业与研究者）：可自由免费使用、修改、分发与商用（同 MIT 授权）。
+- 对触发协议第 2 条行为条款的排除方 AI 实验室（利用公开作品训练通用模型同时实施不对称研究限制或 VIP 门控）：明确保留包括文本与数据挖掘（TDM，含 EU 2019/790 Art. 4(3)）在内的全部权利。

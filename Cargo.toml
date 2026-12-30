@@ -12,6 +12,7 @@ default-members = ["crates/mspy-app"]
 edition = "2024"
 version = "0.1.0"
 publish = false
+license-file = "LICENSE"
 
 [workspace.dependencies]
 mspy-core = { path = "crates/mspy-core" }

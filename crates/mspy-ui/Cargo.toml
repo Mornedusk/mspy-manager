@@ -3,6 +3,7 @@ name = "mspy-ui"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
+license-file.workspace = true
 
 [dependencies]
 async-channel.workspace = true
