@@ -47,7 +47,7 @@ impl Shell {
             )
         } else {
             d.banner.as_ref().filter(|(_, warn)| *warn).map_or_else(
-                || "回车换行（支持空行） · Ctrl+Enter / Ctrl+S 保存生效 · Esc 关闭".into(),
+                || "回车换行 · Ctrl+Enter / Ctrl+S 保存 · Esc 关闭".into(),
                 |(msg, _)| msg.clone(),
             )
         };
@@ -57,17 +57,7 @@ impl Shell {
             .gap(px(10.))
             .px(px(20.))
             .pt(px(6.))
-            .child(
-                col()
-                    .gap(px(4.))
-                    .child(
-                        toolbar()
-                            .child(caption(p, "短语内容"))
-                            .child(grow())
-                            .child(caption(p, format!("{len} / {}", phrases::MAX_PHRASE_LEN))),
-                    )
-                    .child(self.fields[TEXT].clone()),
-            )
+            .pb(px(14.))
             .child(
                 toolbar()
                     .child(
@@ -85,6 +75,17 @@ impl Shell {
                             .child(caption(p, "候选位（1–9）"))
                             .child(self.fields[RANK].clone()),
                     ),
+            )
+            .child(
+                col()
+                    .gap(px(4.))
+                    .child(
+                        toolbar().child(caption(p, "短语内容")).child(grow()).child(
+                            caption(p, format!("{len} / {}", phrases::MAX_PHRASE_LEN))
+                                .when(len > phrases::MAX_PHRASE_LEN, |c| c.text_color(p.error)),
+                        ),
+                    )
+                    .child(self.fields[TEXT].clone()),
             )
             .child(
                 toolbar()

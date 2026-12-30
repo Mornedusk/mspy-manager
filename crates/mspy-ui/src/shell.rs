@@ -279,7 +279,7 @@ impl Shell {
             })
             .detach();
             shell.set(RANK, "1", w, cx);
-            shell.focus(TEXT, w, cx)
+            shell.focus(CODE, w, cx)
         } else {
             shell.root.focus(w, cx)
         }
@@ -300,7 +300,7 @@ impl Shell {
                 cx.quit()
             }
         } else if self.quick {
-            self.focus(TEXT, w, cx)
+            self.focus(CODE, w, cx)
         }
     }
     fn busy(&self, cx: &App) -> bool {
@@ -808,7 +808,11 @@ impl Shell {
             }
             Shortcut::Save if self.quick => self.quick_submit(cx),
             Shortcut::Enter if self.quick && matches!(focused, Some(CODE | RANK)) => {
-                self.quick_submit(cx)
+                if self.value(TEXT, cx).is_empty() {
+                    self.focus(TEXT, w, cx)
+                } else {
+                    self.quick_submit(cx)
+                }
             }
             Shortcut::Save if self.draft.is_some() => self.save_phrase(true, cx),
             Shortcut::Save if self.driver.read(cx).dirty() > 0 => {
@@ -1172,15 +1176,29 @@ fn windows_render_smoke() {
                             .update(cx, |s, w, cx| {
                                 assert_eq!(s.requested, Backdrop::Solid);
                                 assert!(!s.material);
-                                assert!(s.fields[TEXT].read(cx).focus.is_focused(w))
+                                assert!(s.fields[CODE].read(cx).focus.is_focused(w));
+                                s.set(CODE, "kstj", w, cx);
+                            })
+                            .unwrap();
+                        key("enter", cx);
+                        handle
+                            .update(cx, |s, w, cx| {
+                                assert!(s.fields[TEXT].read(cx).focus.is_focused(w));
+                                s.focus(CODE, w, cx);
+                            })
+                            .unwrap();
+                        assert!(requests.try_recv().is_err());
+                        key("tab", cx);
+                        handle
+                            .update(cx, |s, w, cx| {
+                                assert!(s.fields[RANK].read(cx).focus.is_focused(w));
                             })
                             .unwrap();
                         key("tab", cx);
                         handle
                             .update(cx, |s, w, cx| {
-                                assert!(s.fields[CODE].read(cx).focus.is_focused(w));
+                                assert!(s.fields[TEXT].read(cx).focus.is_focused(w));
                                 s.set(TEXT, "快速添加", w, cx);
-                                s.set(CODE, "kstj", w, cx);
                             })
                             .unwrap();
                         draw(cx);
