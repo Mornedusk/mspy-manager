@@ -204,6 +204,7 @@ impl State {
         }
         match event {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK | windows::Win32::UI::Shell::NIN_SELECT => {
+                crate::focus::clear_quick_add_return();
                 self.emit(DesktopEvent::Open(Launch::Main));
             }
             WM_RBUTTONUP | WM_CONTEXTMENU if !self.menu.replace(true) => {
@@ -229,8 +230,14 @@ impl State {
         match msg {
             id if id == self.ipc => {
                 let launch = match (wp.0, lp.0) {
-                    (0, 0) => Launch::Main,
-                    (1, 0) => Launch::QuickAdd,
+                    (0, 0) => {
+                        crate::focus::clear_quick_add_return();
+                        Launch::Main
+                    }
+                    (1, 0) => {
+                        crate::focus::capture_quick_add_return();
+                        Launch::QuickAdd
+                    }
                     (2, 0) => Launch::Tray,
                     _ => return Some(LRESULT(0)),
                 };
@@ -249,6 +256,7 @@ impl State {
                 }
             }
             WM_HOTKEY if wp.0 == 1 && self.controls.try_borrow().is_ok_and(|c| c.hotkey()) => {
+                crate::focus::capture_quick_add_return();
                 self.emit(DesktopEvent::Open(Launch::QuickAdd));
             }
             WM_THEMECHANGED | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {

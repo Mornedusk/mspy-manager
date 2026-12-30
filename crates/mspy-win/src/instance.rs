@@ -160,6 +160,9 @@ impl Desktop {
             forward(&class, ipc, launch)?;
             return Ok(None);
         }
+        if launch == Launch::QuickAdd {
+            crate::focus::capture_quick_add_return();
+        }
         let (tx, rx) = async_channel::unbounded();
         let pump = Pump::start(class, ipc, tx)?;
         Ok(Some(Self {

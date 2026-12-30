@@ -375,7 +375,7 @@ impl Shell {
         }
         if self.quick {
             if matches!(e.command, Command::QuickAdd(_)) {
-                w.remove_window()
+                self.close_quick(w)
             }
             return;
         }
@@ -586,7 +586,7 @@ impl Shell {
                 self.dismiss(w, cx)
             }
         } else if self.quick {
-            w.remove_window()
+            self.close_quick(w)
         } else if self.editing_word.is_some() {
             self.clear_word(w, cx);
             self.focus(WORD, w, cx);
@@ -595,6 +595,10 @@ impl Shell {
         } else if self.driver.read(cx).words.is_some() {
             self.back(w, cx)
         }
+    }
+    fn close_quick(&self, w: &mut Window) {
+        mspy_win::restore_quick_add_return();
+        w.remove_window()
     }
     fn can_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.busy(cx) {
@@ -610,7 +614,9 @@ impl Shell {
             self.present(Panel::Confirm(Confirm::Close), w, cx);
             return false;
         }
-        if !self.quick {
+        if self.quick {
+            mspy_win::restore_quick_add_return();
+        } else {
             self.driver.update(cx, |d, _| d.words = None)
         }
         true
@@ -884,6 +890,7 @@ impl Shell {
                     .when(!narrow, |e| e.child("快速添加"))
                     .tooltip(move |_, cx| cx.new(|_| Tip("快速添加  ·  Alt+Shift+P", p)).into())
                     .on_click(cx.listener(|s, _, _, cx| {
+                        mspy_win::clear_quick_add_return();
                         s.driver.update(cx, |d, cx| d.open(Launch::QuickAdd, cx))
                     })),
             )

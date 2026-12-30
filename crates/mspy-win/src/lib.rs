@@ -63,6 +63,8 @@ mod discovery;
 #[cfg(windows)]
 mod events;
 #[cfg(windows)]
+mod focus;
+#[cfg(windows)]
 mod instance;
 #[cfg(windows)]
 mod native;
@@ -78,6 +80,7 @@ pub use {
     appearance::{appearance, decorate},
     dialogs::{choose_file, choose_file_async, show_error},
     discovery::{data_root, discover},
+    focus::{clear_quick_add_return, restore_quick_add_return},
     instance::Desktop,
 };
 

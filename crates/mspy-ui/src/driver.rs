@@ -280,6 +280,9 @@ impl Driver {
     }
     pub fn open(&mut self, target: Launch, cx: &mut Context<Self>) {
         let quick = target == Launch::QuickAdd;
+        if !quick {
+            mspy_win::clear_quick_add_return();
+        }
         let i = usize::from(quick);
         if self.opening[i] {
             return;
@@ -385,7 +388,7 @@ impl Driver {
                         "已恢复迁移包设置，没有新增短语或词库包。".into()
                     }),
                     Detail::Applied { report } => {
-                        warning |= report.warning.is_some() || report.reload != Reload::Observed;
+                        warning |= report.warning.is_some() || report.reload == Reload::Unavailable;
                         notices.extend(report.warning);
                         Some(
                             match report.reload {

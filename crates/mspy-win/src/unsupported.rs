@@ -49,3 +49,5 @@ pub fn choose_file_async(
 pub fn show_error(message: &str) {
     eprintln!("{message}");
 }
+pub fn clear_quick_add_return() {}
+pub fn restore_quick_add_return() {}

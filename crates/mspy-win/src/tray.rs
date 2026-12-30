@@ -260,6 +260,7 @@ pub(super) fn menu(hwnd: HWND) -> Result<Option<DesktopEvent>> {
         AppendMenuW(menu.0, MF_STRING, 3, w!("退出")).map_err(win_error)?;
         let mut point = POINT::default();
         GetCursorPos(&mut point).map_err(win_error)?;
+        let caller = GetForegroundWindow();
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(
             menu.0,
@@ -272,8 +273,14 @@ pub(super) fn menu(hwnd: HWND) -> Result<Option<DesktopEvent>> {
         );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         Ok(match cmd.0 {
-            1 => Some(DesktopEvent::Open(Launch::Main)),
-            2 => Some(DesktopEvent::Open(Launch::QuickAdd)),
+            1 => {
+                crate::focus::clear_quick_add_return();
+                Some(DesktopEvent::Open(Launch::Main))
+            }
+            2 => {
+                crate::focus::note_quick_add_return_from(caller);
+                Some(DesktopEvent::Open(Launch::QuickAdd))
+            }
             3 => Some(DesktopEvent::Quit),
             _ => None,
         })

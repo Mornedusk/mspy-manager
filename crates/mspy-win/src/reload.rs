@@ -116,25 +116,21 @@ pub(super) fn notify(dir: &Path, changes: &Image) -> CommitReport {
     report(dir, changes, status)
 }
 
-fn report(dir: &Path, changes: &Image, status: Status) -> CommitReport {
-    let mut note = String::from(match status {
-        Status::Running => "词库已保存。微软拼音正在运行，切换输入法后请确认候选词是否生效。",
-        Status::Absent => "词库已保存。当前会话未发现微软拼音进程，请在下次启用微软拼音时确认。",
-        Status::Unknown => "词库已保存。无法确认微软拼音进程状态，请重新启用输入法并确认。",
-    });
+fn report(dir: &Path, changes: &Image, _status: Status) -> CommitReport {
+    let mut warning = None;
     for (&slot, bytes) in changes {
         if let Err(e) = verify(&dir.join(filename(slot)), bytes) {
-            note = if e.kind == mspy_core::ErrorKind::Changed {
-                "保存后检测到词库被再次改写，可能是输入法缓存写回。请重新加载并核对快照。".into()
+            warning = Some(if e.kind == mspy_core::ErrorKind::Changed {
+                "保存后检测到词库被再次改写，可能是输入法缓存写回。请重新加载并核对词库。".into()
             } else {
-                "保存后无法复核词库内容，请重新加载并检查快照。".into()
-            };
+                "保存后无法复核词库内容，请重新加载并检查词库。".into()
+            });
             break;
         }
     }
     CommitReport {
         reload: Reload::Pending,
-        warning: Some(note),
+        warning,
     }
 }
 
